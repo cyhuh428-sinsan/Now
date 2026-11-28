@@ -9,7 +9,7 @@ SUPPORTED_NOTE_TYPES = ["daily", "tree", "record", "worklog"]
 # GitHub Release API 등 외부 서비스를 요청마다 부르지 않기 위해 코드 상수로 둔다.
 # Web·Windows 릴리스마다 Desktop package/lock과 양 app의 APP_VERSION을 맞춘다.
 LATEST_APP_VERSION = "2.4.2"
-ANDROID_APP_VERSION = "2.3.9"
+ANDROID_APP_VERSION = "2.3.7"
 GITHUB_RELEASE_REPO = "cyhuh428-sinsan/Now"
 
 # 사설 네트워크 연결 판정에 쓸 수 있는 무인증 엔드포인트 목록.
