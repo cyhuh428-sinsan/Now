@@ -3,35 +3,26 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
-import {setTimeout as delay} from 'node:timers/promises';
 import {DatabaseSync} from 'node:sqlite';
 import {createRequire} from 'node:module';
-import {CdpClient,evaluate,freePort} from './check-desktop-storage.mjs';
+import {evaluate,freePort} from './check-desktop-storage.mjs';
+import {createIsolatedRun,debuggerFor,projectRootFor,requestNormalQuit,waitFor,within} from './isolated-qa-lifecycle.mjs';
 
 const repo=path.resolve(fileURLToPath(new URL('../..',import.meta.url)));
-const canonical=path.resolve(repo,'../..');
+const canonical=projectRootFor(repo);
 const nodeModules=path.join(canonical,'desktop','node_modules');
-const run=await fs.mkdtemp(path.join(canonical,'docs','2.4.2','qa','close-recovery-gui-'));
-const profile=path.join(run,'profile'),choices=path.join(run,'choices.log');
-await fs.mkdir(profile);
 const documents=createRequire(import.meta.url)('../document-file.cjs');
-const file=path.join(profile,'nownote-desktop-store.json');
-documents.initialize(file);
-documents.writeKey(file,'nownote.web.settings.v1',{server:{mode:'local'}},null);
-documents.writeKey(file,'nownote.history.v1',{schema_version:1,contexts:{}},null);
-documents.closeAll();
+const fixture=await createIsolatedRun({project:canonical,documents,label:'close-recovery-gui'});
+const {directory:run,profile}=fixture;
+const choices=path.join(run,'choices.log'),reportPath=run+'-result.json';
 const bootstrap=path.join(run,'bootstrap.cjs');
 await fs.writeFile(bootstrap,`const {app,dialog,session}=require('electron');
 const fs=require('node:fs');
-const syncDialog=dialog.showMessageBoxSync.bind(dialog);
-dialog.showMessageBoxSync=options=>options?.title==='NowNote 저장소 형식 이전'&&options.buttons?.length===2?0:syncDialog(options);
 process.on('uncaughtException',error=>{fs.appendFileSync(${JSON.stringify(path.join(run,'error.log'))},error.stack+'\\n');});
 const choices=${JSON.stringify(choices)};
 const original=dialog.showMessageBox.bind(dialog);
 dialog.showMessageBox=(window,options)=>{
-  if(options?.message==='복구 사본을 안전하게 보전하지 못해 종료하지 않았습니다.'){
-    fs.appendFileSync(${JSON.stringify(path.join(run,'error.log'))},'Recovery refused.\\n');return Promise.resolve({response:0});
-  }
+  if(globalThis.qaNormalCleanup&&options?.buttons?.includes('그래도 종료'))return Promise.resolve({response:options.buttons.indexOf('그래도 종료')});
   if(options?.buttons?.[1]!=='복구 사본 보전 후 종료')return original(window,options);
   const count=fs.existsSync(choices)?fs.readFileSync(choices,'utf8').trim().split('\\n').length:0;
   fs.appendFileSync(choices,JSON.stringify({buttons:options.buttons,defaultId:options.defaultId,cancelId:options.cancelId})+'\\n');
@@ -52,29 +43,21 @@ const value='QA last edit: recovery text only';
 const control='QA previously saved original';
 const title='QA recovery title';
 
-async function until(fn,label,ms=15000){
-  const end=Date.now()+ms;
-  while(Date.now()<end){try{const v=await fn();if(v)return v;}catch{}await delay(65);}
-  throw Error(label);
-}
+const until=waitFor;
+let activeChild=null;
 async function launch(){
   const port=await freePort(),inspectPort=await freePort();
   const env={...process.env,NODE_PATH:nodeModules,NOWNOTE_DESKTOP_USER_DATA_DIR:profile};delete env.ELECTRON_RUN_AS_NODE;
   const log=await fs.open(path.join(run,'electron.log'),'a');
+  fixture.assertLaunchReady();
   const child=spawn(candidate,[`--remote-debugging-port=${port}`,`--inspect=127.0.0.1:${inspectPort}`,'--disable-gpu',bootstrap],{env,windowsHide:true,stdio:['ignore',log.fd,log.fd]});
+  child.on('error',error=>console.error('Could not start isolated Electron:',error.message));
+  fixture.track(child);activeChild={child,inspectPort,client:null,main:null};
   await log.close();
   child.unref();
-  const target=await until(async()=>{
-    const pages=await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    return pages.find(p=>p.type==='page'&&p.url.includes('/app/index.html'));
-  },'isolated app page');
-  const client=await CdpClient.connect(target.webSocketDebuggerUrl);
-  const inspector=await until(async()=>{
-    const targets=await (await fetch(`http://127.0.0.1:${inspectPort}/json/list`)).json();
-    return targets[0];
-  },'isolated main inspector');
-  const main=await CdpClient.connect(inspector.webSocketDebuggerUrl);
-  const page={send:(method,params)=>client.send(method,params)};
+  const client=activeChild.client=await debuggerFor(port,target=>target.type==='page'&&target.url.includes('/app/index.html'),'isolated app page');
+  const main=activeChild.main=await debuggerFor(inspectPort,()=>true,'isolated main inspector');
+  const page={send:(method,params)=>within(client.send(method,params),'isolated renderer operation')};
   await until(()=>evaluate(page,'typeof noteHistory!=="undefined"&&Boolean(noteHistoryStartupReady)'),'isolated full editor ready');
   return {child,client,page,main};
 }
@@ -82,14 +65,16 @@ function setContent(body){
   return `(()=>{const editor=document.getElementById('treeContent');editor.value=${JSON.stringify(body)};editor.dispatchEvent(new Event('input',{bubbles:true}));return editor.value;})()`;
 }
 async function close(instance){
-  await evaluate(instance.main,`(()=>{const e=process.getBuiltinModule('module').createRequire(process.execPath)('electron');setTimeout(()=>e.BrowserWindow.getAllWindows()[0].close(),0);return true;})()`);
+  await fixture.observeProcesses();
+  await within(evaluate(instance.main,`(()=>{const e=process.getBuiltinModule('module').createRequire(process.execPath)('electron');setTimeout(()=>e.BrowserWindow.getAllWindows()[0].close(),0);return true;})()`),'memo window close');
 }
 async function exitNormally(instance){
   instance.main.close();
   await until(()=>instance.child.exitCode!==null,'normal Electron exit');
-  assert.equal(instance.child.exitCode,0);instance.client.close();
+  assert.equal(instance.child.exitCode,0);instance.client.close();activeChild=null;
 }
-let instance;
+let instance,failure;
+const report={sqliteV2BeforeLaunch:true,normalExit:false,cleaned:false};
 try{
   instance=await launch();
   const companion=await evaluate(instance.page,`(async()=>{
@@ -146,13 +131,26 @@ try{
   const finalPrompts=(await fs.readFile(choices,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
   assert.equal(finalPrompts.length,3);assert.equal(finalPrompts[2].buttons[2],'그래도 종료');
   const result={sameWindowBackgroundLibraryWriteKeptJournalGrant:true,untouchedWithBackgroundErrorClosedWithoutPrompt:true,explicitExitWithFailedSave:true,continuedWithDraft:true,confirmedRecoveryBeforeNormalExit:true,reviewedAfterRestart:true,ciphertextOnly:true,otherScopeIsolated:true,originalUnchangedBeforeManualRestore:true,manualRestorePersistedAfterRestart:true,normalCloseWhileSyncIdleUnresolved:true};
-  await fs.writeFile(path.join(run,'result.json'),JSON.stringify(result,null,2));
-  console.log(JSON.stringify({run,...result}));
-} finally {
-  if(instance){instance.client.close();instance.main.close();}
-  for(const filename of ['electron.log','error.log']){
-    const log=await fs.readFile(path.join(run,filename),'utf8').catch(()=>'');
-    if(log)console.log(log);
-  }
-  // A diagnosis failure must not force-close even the isolated app.
+  Object.assign(report,result);
+} catch(error){failure=error;}
+finally {
+  activeChild?.client?.close();activeChild?.main?.close();
+  try{
+    if(activeChild?.child.pid&&activeChild.child.exitCode===null&&activeChild.child.signalCode===null){
+      await fixture.observeProcesses().catch(()=>{});
+      await requestNormalQuit(activeChild.inspectPort,profile,{syntheticRecoveryChoice:true});
+      await until(()=>activeChild.child.exitCode!==null,'normal exit after test failure');
+    }
+    if(activeChild?.child.pid)assert.equal(activeChild.child.exitCode,0);
+    report.normalExit=true;
+    if(failure)for(const filename of ['electron.log','error.log']){
+      const log=await fs.readFile(path.join(run,filename),'utf8').catch(()=>'');
+      if(log)report[filename]=log;
+    }
+    report.cleaned=await fixture.clean({attempts:5});
+  }catch(error){report.cleanupError=error.message;report.retainedPath=run;failure??=error;}
+  if(failure)report.error=failure.message;
+  await fs.writeFile(reportPath,JSON.stringify(report,null,2)+'\n');
+  console.log(JSON.stringify({reportPath,...report}));
 }
+if(failure)throw failure;
