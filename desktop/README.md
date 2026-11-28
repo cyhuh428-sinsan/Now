@@ -45,6 +45,16 @@ cd desktop
 npm run check:storage
 ```
 
+## Windows 격리 시작·종료 시험
+
+```powershell
+node desktop/scripts/check-packaged-startup.mjs '<프로젝트 내부>/win-unpacked/NowNote.exe'
+```
+
+설치파일을 실행하지 않고 이미 풀어 놓은 Windows 패키지만 시험합니다. 시험 도구가 프로젝트 안에 빈 합성 저장소를 만들고 SQLite v2를 확인한 뒤 실행하므로, 일반 시작 시험에서 이전 확인창을 승인하거나 기다리지 않습니다. 이전 확인창 자체를 확인하는 시험은 별도로 실행합니다.
+
+도구는 앱에 정상 종료를 요청하고 하위 프로세스까지 사라지면 합성 프로필과 실행 로그 폴더를 지웁니다. 결과 JSON은 `docs/2.4.2/qa`에 따로 남습니다. 정상 종료를 확인할 수 없으면 강제 종료하지 않고 남은 경로를 결과에 기록합니다. 편집본 복구 시험 `node desktop/scripts/check-memo-close-recovery.mjs`도 같은 격리·정리 규칙을 사용합니다.
+
 ## Obsidian Vault 수동 동기화
 
 설치형 화면 설정에서 Vault 폴더를 고른 뒤 **변경 내용 비교**를 실행합니다. 비교는 파일과 메모를 변경하지 않습니다. 목록의 기본 작업은 보류이며, 항목별 방향을 선택하고 **선택 항목 동기화**를 눌러야 반영됩니다. 주제·분류 본문은 각 폴더의 `_index.md`에 저장됩니다. Vault에만 있는 파일이나 빈 폴더는 가져올 상위 항목을 지정할 수 있습니다.
