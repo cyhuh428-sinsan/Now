@@ -11,7 +11,9 @@ contextBridge.exposeInMainWorld("nownoteDesktop", {
     if(typeof listener!=='function')throw Error('화면 이동 처리 함수를 확인하세요.');
     ipcRenderer.on('nownote:selected-open-full',(_event,action)=>listener(action==='help'?'help':'all'));
   },
-  onPrepareClose:(prepare,cancel)=>{
+  recoveryList:scope=>ipcRenderer.invoke('nownote:close-recovery-list',scope),
+  recoveryRead:(scope,id)=>ipcRenderer.invoke('nownote:close-recovery-read',scope,id),
+  onPrepareClose:(prepare,cancel,recovery)=>{
     if(typeof prepare!=='function'||typeof cancel!=='function')throw Error('종료 저장 처리 함수를 확인하세요.');
     ipcRenderer.on('nownote:prepare-close',async(_event,id)=>{
       let saved=false;
@@ -19,6 +21,11 @@ contextBridge.exposeInMainWorld("nownoteDesktop", {
       ipcRenderer.send('nownote:close-ready',id,saved);
     });
     ipcRenderer.on('nownote:cancel-close',()=>cancel());
+    ipcRenderer.on('nownote:preserve-close',async(_event,id)=>{
+      let draft=null;
+      try{draft=await recovery?.();}catch{}
+      ipcRenderer.send('nownote:preserve-close-ready',id,draft);
+    });
     ipcRenderer.send('nownote:close-listener-ready');
   },
   openWorkspace: (workspace,navigation=null)=>ipcRenderer.invoke('nownote:open-workspace',workspace,navigation),

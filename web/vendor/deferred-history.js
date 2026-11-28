@@ -181,6 +181,7 @@
           failed:Boolean(failed),unsupported:!suspended&&bound!==contextKey()};
       },
       idle:()=>full?full.idle():loading?loading.then(store=>store.idle()):selectedTail.then(()=>{}),
+      localIdle:()=>full?full.localIdle():loading?loading.then(store=>store.localIdle()):selectedTail.then(()=>{}),
       suspend(){epoch++;suspended=true;full?.suspend();full=null;preview=null;selectedView=null;browseIndex=null;loading=null;failed=null;selectedTail=Promise.resolve();},
       suspended:()=>suspended,
       invalidate(){epoch++;full?.invalidate();loading=null;},

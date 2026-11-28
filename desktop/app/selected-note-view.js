@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  function mount({native,catalogue,drawRows,revealRow,saveDraft,openFull,sync}){
+  function mount({native,catalogue,drawRows,revealRow,saveDraft,openFull,sync,recoveryScope}){
     const $=id=>document.getElementById(id);
     const view=$('treeView'),editors={title:$('treeTitleInput'),content:$('treeContent')};
     const panel=$('treeEditor'),empty=$('emptyTreeEditor'),status=$('treeSavedLabel');
@@ -71,9 +71,9 @@
       status.textContent=phase==='failed'?(selection.pending()?'저장 실패 · 편집본 보존':'메모 판본 확인 필요'):phase==='loading'?'본문 읽는 중':
         phase==='readonly'?'읽기 전용':phase==='ready'?(selection.pending()?'저장 중':'저장됨'):'메모를 선택하세요';
     }
-    async function flush(){
+    async function flush({waitForSync=true}={}){
       clearTimeout(timer);
-      if(syncFlight)await syncFlight;
+      if(waitForSync&&syncFlight)await syncFlight;
       if(composing)return false;
       if(selection.state()==='failed')return !selection.pending();
       const saved=!selection.view()||await selection.flush();paint();return saved;
@@ -125,11 +125,14 @@
       syncFlight=(async()=>{
         try{
           const result=await sync(stamp);
+          if(leaving)return;
           syncStatus.textContent=result.held.length?' · 일부 동기화 보류':'';
           if(result.stamp===stamp)return;
         }catch{syncStatus.textContent=' · 동기화 확인 필요';}
+        if(leaving)return;
         try{
           const next=await native.catalog();
+          if(leaving)return;
           if(next.status!=='ready')throw Error('메모 목록 판본을 확인하지 못했습니다.');
           if(next.stamp===stamp)return;
           stamp=next.stamp;
@@ -137,6 +140,7 @@
           const id=selection.view()?.id;
           if(id){
             const note=await native.read({id,stamp});
+            if(leaving)return;
             if(composing)await new Promise(resolve=>{compositionDone=resolve;});
             compositionDone=null;
             selection.rebind(note,()=>{positions.remember(id,editors);displayed=null;});
@@ -200,8 +204,13 @@
     window.nownoteDesktop.onWorkspaceNavigation(()=>{void toFull();});
     window.nownoteDesktop.onPrepareClose(async()=>{
       if(composing||leaving)return false;
-      leaving=true;paint();return flush();
-    },()=>{leaving=false;paint();});
+      leaving=true;paint();return !selection.pending()||flush({waitForSync:false});
+    },()=>{leaving=false;paint();scheduleSync(0);},()=>{
+      const note=selection.view();
+      if(composing||!note||note.readOnly||!recoveryScope)return null;
+      leaving=true;paint();
+      return {scope:recoveryScope,notes:[{id:note.id,title:note.title,content:note.content}]};
+    });
     draw();paint();view.dataset.selectedNotes='active';
     if(roots.length)void select(roots[0].id);
     if(sync){window.addEventListener('online',()=>scheduleSync(0));scheduleSync(1600);}

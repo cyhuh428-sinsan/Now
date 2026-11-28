@@ -339,22 +339,24 @@ function writeKey(storePath,key,value,expected,token=null,renewToken=false){
   return {...result,updatedAt:next.metadata.updatedAt};
 }
 function writeHistoryCompanion(storePath,key,value,expected,token){
-  if(!['nownote.web.settings.v1','nownote.web.v1'].includes(key))throw Error('Unsupported journal companion key');
+  if(!['nownote.web.settings.v1','nownote.web.v1','nownote.library.v1'].includes(key))throw Error('Unsupported journal companion key');
   const database=open(storePath),journal='value:nownote.history.v1';
-  // Only a current, full grant may follow its own companion transaction.
+  // Renew only an exact current journal/metadata grant, inside the companion transaction.
   const current=token&&isDeepStrictEqual(database.readWriteToken(journal),token);
   if(!current||originalState(database.read(META)).pending)return writeKey(storePath,key,value,expected);
   return writeKey(storePath,key,value,expected,token,true);
 }
-function writeSettings(storePath,request){
+function writeSettings(storePath,request,token=null){
   if(!request||Object.keys(request).sort().join(',')!=='expected,next,stamp'||request.expected===undefined
     ||!request.next||typeof request.next!=='object'||Array.isArray(request.next))throw Error('Invalid settings save request');
   const database=open(storePath),file=database.read(META),key='nownote.web.settings.v1';
   if(originalState(file).pending)throw Error('Protection transition prevents settings save');
   const next={...file,metadata:{...file.metadata,updatedAt:new Date().toISOString()},keys:file.keys.includes(key)?file.keys:[...file.keys,key]};
-  database.commit([{key:`value:${key}`,value:request.next,expected:request.expected},{key:META,value:next,expected:file}],
-    {journal:{key:'value:nownote.history.v1',stamp:request.stamp}});
-  return {ok:true,updatedAt:next.metadata.updatedAt};
+  const journalKey='value:nownote.history.v1';
+  const current=token&&isDeepStrictEqual(database.readWriteToken(journalKey),token)?token:null;
+  const saved=database.commit([{key:`value:${key}`,value:request.next,expected:request.expected},{key:META,value:next,expected:file}],
+    {journal:{key:journalKey,stamp:request.stamp},token:current,renewToken:Boolean(current)});
+  return {ok:true,updatedAt:next.metadata.updatedAt,...(saved.token?{token:saved.token}:{})};
 }
 function update(storePath,transform,expectedHash){
   const database=open(storePath),before=snapshot(database);

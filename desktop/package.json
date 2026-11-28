@@ -25,6 +25,7 @@
       "main.cjs",
       "preload.cjs",
       "memo-close.cjs",
+      "memo-close-recovery.cjs",
       "journal-catalog.cjs",
       "journal-sync-plan.cjs",
       "journal-receive.cjs",
