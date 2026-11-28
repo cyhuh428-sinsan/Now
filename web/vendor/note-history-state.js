@@ -141,11 +141,15 @@
       if (!context().enabled || context().online === false || !readable() || failed) return;
       const ctx = { ...context() }, epoch = generation;
       if (legacyPending()) return;
+      const held=[];
       running = (async () => {
         for (const [id, item] of Object.entries(bucket(ctx)?.notes || {})) {
           if(onlyIds&&!onlyIds.includes(id))continue;
           if (blocked(id)) continue;
           if (!active(ctx, epoch) || failed) return;
+          if(options?.automatic===true&&(item.outbox.some(op=>op.sent)||item.revisions.some(r=>!r.imported&&r.import_request))){
+            held.push(id);continue;
+          }
           if (item.needsBaseline) {
             try {
               let current = null;
@@ -209,7 +213,7 @@
               break;
             }
           }
-          if (!item.outbox.length && !item.dirty && !item.conflict && active(ctx, epoch)) {
+          if (options?.refreshCurrent !== false && !item.outbox.length && !item.dirty && !item.conflict && active(ctx, epoch)) {
             const previousDraft = copy(item.draft);
             try {
               const current = await request(ctx, 'current', 'GET', { local_id: id });
@@ -224,6 +228,7 @@
             }
           }
         }
+        return {held};
       })().finally(() => { running = null; });
       return running;
     }
@@ -308,6 +313,16 @@
     }
     return {
       track, edit, seal, sync, compare, importPending, restore, restoreLocal, bindBaseline, validateImport,
+      async receiveCurrent(id,remote,guard){
+        if(!guard.active()||blocked(id)||failed||legacyPending())return {status:'held'};
+        const ctx=requireWritable(),item=entry(id);
+        const applied=globalThis.NowJournalReceiveRules?.applyCurrent(item,remote,{id,owner:ctx.owner});
+        if(applied?.status!=='ready')return {status:applied?.status||'held'};
+        if(!guard.active())return {status:'held'};
+        Object.assign(item,applied.next);
+        await save(true,guard,id);
+        return {status:'applied'};
+      },
       blocked,
       protectionOperations: () => copy(data?.protection_operations || {}),
       async saveProtection(marker, guard = null) {

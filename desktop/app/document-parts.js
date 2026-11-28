@@ -132,7 +132,7 @@
         if(!error||[...error.keys()].sort().join(',')!=='code,message'
           ||typeof(yield* value([...location,'error','code']))!=='string'
           ||typeof(yield* value([...location,'error','message']))!=='string')return unavailable();
-        errorValue=yield* value([...location,'error']);
+        errorValue={code:yield* value([...location,'error','code']),message:''};
       }
       if(entry.has('wiki_source_snapshot')&&(!id.startsWith('wiki-source:')||!(yield* object([...location,'wiki_source_snapshot']))))return unavailable();
       const base=yield* object([...location,'base']);
@@ -163,7 +163,7 @@
       const needsBaseline=entry.has('needsBaseline')?yield* value([...location,'needsBaseline']):undefined;
       const replicaSelected=entry.has('replicaSelected')?yield* value([...location,'replicaSelected']):undefined;
       Object.defineProperty(notes,id,{enumerable:true,value:{projection:'current_v1',raw,draft,base:{head_revision_id:head,crypto_epoch:0},
-        localOnly,skipAutomaticSync:Boolean(!needsBaseline&&(conflicted||!replicaSelected||localOnly)),
+        localOnly,needsBaseline:needsBaseline===true,skipAutomaticSync:Boolean(!needsBaseline&&(conflicted||!replicaSelected||localOnly)),
         dirty:entry.has('dirty')?yield* value([...location,'dirty']):undefined,pending:pending.part.entries.length,conflicted,conflictCode,error:errorValue}});
     }
     return {projection:'journal_current_v1',supported:true,account,notes,wikiIds,wikiIndexSupported,

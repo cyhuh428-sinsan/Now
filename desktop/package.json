@@ -1,6 +1,6 @@
 {
   "name": "nownote-desktop",
-  "version": "2.4.1",
+  "version": "2.4.2",
   "private": true,
   "description": "NowNote Windows desktop client with the Web-equivalent surface.",
   "author": "Sinsan",
@@ -17,13 +17,21 @@
   "build": {
     "appId": "kr.sinsan.nownote",
     "productName": "NowNote",
-    "afterPack": "./build/after-pack.cjs",
+    "afterSign": "./build/after-sign.cjs",
     "directories": {
       "output": "dist"
     },
     "files": [
       "main.cjs",
       "preload.cjs",
+      "memo-close.cjs",
+      "journal-catalog.cjs",
+      "journal-sync-plan.cjs",
+      "journal-receive.cjs",
+      "desktop-delta-receive.cjs",
+      "selected-auto-sync.cjs",
+      "tree-startup.cjs",
+      "lazy-edit-session.cjs",
       "vault-*.cjs",
       "store-file.cjs",
       "document-store.cjs",

@@ -2580,6 +2580,26 @@ kbd {
   align-content: start;
 }
 
+.tree-panel:has(> .tree-window) { overflow-anchor: none; }
+.tree-window { position: relative; display: block; }
+.tree-window > .tree-node {
+  position: absolute;
+  inset-inline: 0;
+  box-sizing: border-box;
+  padding-inline-start: var(--tree-row-indent);
+}
+.tree-window > .virtual-child::before {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(var(--tree-row-indent) - 12px);
+  border-inline-start: 1px solid var(--line);
+  content: "";
+  pointer-events: none;
+}
+.tree-window > .tree-node > .tree-row { height: 100%; box-sizing: border-box; }
+.tree-window .tree-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.selected-note-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
+
 .tree-node {
   min-width: 0;
   border: 0;

@@ -2,15 +2,98 @@ const fs=require('node:fs');
 const path=require('node:path');
 const {createHash,randomUUID}=require('node:crypto');
 const {createPartitionedStore}=require('./partitioned-store.cjs');
+const {assertProfileFile}=require('./document-store.cjs');
+const {DatabaseSync}=require('node:sqlite');
+const parts=require('./app/document-parts.js');
 const {isDeepStrictEqual}=require('node:util');
+const receive=require('./journal-receive.cjs');
 const FORMAT='nownote-sqlite-parts-v1',META='$file';
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const databases=new Map();
+const storageOptions=new Map();
 const markerPath=storePath=>`${storePath}.sqlite`;
+function assertTokenProfilePath(storePath,profileDirectory){
+  for(const filename of [storePath,markerPath(storePath),storePath+'.original-v1.json'])assertProfileFile(filename,profileDirectory);
+}
+function sha256File(filename){
+  const digest=createHash('sha256'),buffer=Buffer.allocUnsafe(256*1024),fd=fs.openSync(filename,'r');
+  try{
+    for(let count;(count=fs.readSync(fd,buffer,0,buffer.length,null))>0;)digest.update(buffer.subarray(0,count));
+    return digest.digest('hex');
+  }finally{fs.closeSync(fd);}
+}
+function assertTokenUpgradeReady(storePath){
+  const filename=markerPath(storePath);
+  const blocked=message=>Object.assign(Error(message),{code:'NOWNOTE_V2_PREFLIGHT_BLOCKED'});
+  const db=new DatabaseSync(filename,{readOnly:true});
+  try{
+    db.exec('BEGIN');
+    const query=db.prepare('SELECT payload FROM documents WHERE scope=? AND id=?');
+    const read=(scope,path,shallow=false)=>{
+      if(!db.prepare('SELECT 1 FROM documents WHERE scope=? LIMIT 1').get(scope))return {found:false};
+      const steps=parts.selectSteps(path,shallow);let step=steps.next();
+      while(!step.done){
+        const row=query.get(scope,step.value);
+        step=steps.next(row?JSON.parse(row.payload):undefined);
+      }
+      return step.value;
+    };
+    const metadata=read(META,[]);
+    if(!metadata.found||!metadata.value)throw Error('Missing document file metadata');
+    const original=originalState(metadata.value),copy=storePath+'.original-v1.json';
+    if(original.pending)throw blocked('보호 전환을 마친 뒤 저장소를 이전할 수 있습니다.');
+    if(original.required!==fs.existsSync(copy)||original.required&&sha256File(copy)!==original.hash)
+      throw blocked('보존 원본을 확인하지 못해 저장 형식을 이전하지 않았습니다.');
+    const scope='value:nownote.history.v1',operations=read(scope,['protection_operations'],true);
+    if(operations.found){
+      if(operations.part?.type!=='object')throw blocked('보호 전환 기록을 복구한 뒤 저장소를 이전할 수 있습니다.');
+      for(const [id] of operations.part.entries){
+        if(read(scope,['protection_operations',id,'phase']).value!=='complete')
+          throw blocked('보호 전환을 마친 뒤 저장소를 이전할 수 있습니다.');
+      }
+    }
+  }finally{db.close();}
+}
+function openProductStore(storePath,{profileDirectory,approveLegacy,approveUpgrade,onUpgradeBlocked}={}){
+  const filename=markerPath(storePath);
+  assertTokenProfilePath(storePath,profileDirectory);
+  const pointer=fs.existsSync(storePath)&&fs.statSync(storePath).size<=256?fs.readFileSync(storePath):null;
+  if(!pointer||JSON.parse(pointer.toString('utf8')).storage_backend!==FORMAT){
+    initialize(storePath,{approveLegacy});
+    return historyProtocol(storePath);
+  }
+  if(!fs.existsSync(filename))throw Error('Document database is missing; original files were not replaced.');
+  const probe=new DatabaseSync(filename,{readOnly:true});
+  let version;
+  try{version=probe.prepare('PRAGMA user_version').get().user_version;}finally{probe.close();}
+  if(![1,2].includes(version))throw Error('Unsupported document store version');
+  if(databases.has(filename))throw Error('저장소가 이미 열려 있어 이전할 수 없습니다.');
+  storageOptions.set(filename,{schemaVersion:2,profileDirectory,approveUpgrade:evidence=>{
+    assertTokenUpgradeReady(storePath);
+    if(typeof approveUpgrade!=='function'||approveUpgrade(evidence)!==true)return false;
+    assertTokenProfilePath(storePath,profileDirectory);
+    if(fs.statSync(storePath).size!==pointer.length||!pointer.equals(fs.readFileSync(storePath)))throw Error('이전 승인 중 저장소가 변경되어 중단했습니다.');
+    assertTokenUpgradeReady(storePath);
+    return true;
+  }});
+  try{
+    initialize(storePath,{approveLegacy});
+    storageOptions.set(filename,{schemaVersion:2,profileDirectory});
+    return 2;
+  }catch(error){
+    storageOptions.delete(filename);
+    if(!['NOWNOTE_V2_DECLINED','NOWNOTE_V2_PREFLIGHT_BLOCKED'].includes(error.code))throw error;
+    if(error.code==='NOWNOTE_V2_PREFLIGHT_BLOCKED')onUpgradeBlocked?.(error.message);
+    initialize(storePath,{approveLegacy});
+    return 1;
+  }
+}
+function historyProtocol(storePath){return storageOptions.get(markerPath(storePath))?.schemaVersion===2?2:1;}
 function open(storePath){
   const filename=markerPath(storePath);
+  if(historyProtocol(storePath)===2)assertTokenProfilePath(storePath,storageOptions.get(filename).profileDirectory);
   if(!fs.existsSync(filename))throw Error('Document database is missing; original files were not replaced.');
-  if(!databases.has(filename))databases.set(filename,createPartitionedStore(filename));
+  if(!databases.has(filename))databases.set(filename,createPartitionedStore(filename,storageOptions.get(filename)));
   return databases.get(filename);
 }
 function atomic(filename,bytes,temp=`${filename}.${randomUUID()}.tmp`){
@@ -43,8 +126,17 @@ function assertLegacyProtectionSettled(values){
     for(const child of Object.values(value))if(child&&typeof child==='object')pending.push(child);
   }
 }
+function assertMigrationFiles(storePath){
+  const database=markerPath(storePath);
+  for(const filename of [storePath,storePath+'.original-v1.json',database,...['-wal','-shm','-journal'].map(ext=>database+ext)]){
+    const file=fs.lstatSync(filename,{throwIfNoEntry:false});
+    if(file&&(!file.isFile()||file.isSymbolicLink()||file.nlink!==1))
+      throw Error('저장소 이전 파일이 일반 단독 파일이 아닙니다. 기존 자료는 보존했습니다.');
+  }
+}
 function initialize(storePath,{syntheticLegacy=false,approveLegacy=null}={}){
   fs.mkdirSync(path.dirname(storePath),{recursive:true});
+  assertMigrationFiles(storePath);
   const exists=fs.existsSync(storePath),bytes=exists?fs.readFileSync(storePath):null;
   const original=exists?JSON.parse(bytes.toString('utf8')):{version:1,updatedAt:null,values:{}};
   if(original.storage_backend===FORMAT){open(storePath);return;}
@@ -61,6 +153,7 @@ function initialize(storePath,{syntheticLegacy=false,approveLegacy=null}={}){
         if(typeof approveLegacy==='function')error.code='NOWNOTE_MIGRATION_DECLINED';
         throw error;
       }
+      assertMigrationFiles(storePath);
       if(hash(fs.readFileSync(storePath))!==evidence.sourceSha256)throw Error('Migration source changed while approval was pending; original preserved.');
     }
     // Old encrypted bundles bind their exact store inventory; a retained copy cannot be appended to them.
@@ -82,6 +175,7 @@ function initialize(storePath,{syntheticLegacy=false,approveLegacy=null}={}){
     const reconstructed=snapshot(database).store;
     if(!isDeepStrictEqual(reconstructed,original))throw Error('Migration verification failed; original preserved.');
     if(bytes){
+      assertMigrationFiles(storePath);
       const backup=`${storePath}.original-v1.json`;
       if(fs.existsSync(backup)){if(hash(fs.readFileSync(backup))!==digest)throw Error('Original backup changed');}
       else{
@@ -132,6 +226,7 @@ function retained(storePath){
     const actual=temporary&&candidates.find(name=>fold(name)===fold(temporary));
     if(actual){
       const candidate=path.join(path.dirname(filename),actual);
+      if(historyProtocol(storePath)===2)assertProfileFile(candidate,storageOptions.get(markerPath(storePath)).profileDirectory);
       if(fs.lstatSync(candidate).isSymbolicLink()||hash(fs.readFileSync(candidate))!==state.pending.after
         ||hash(fs.readFileSync(filename))!==digest)throw Error('Original temporary copy changed; all copies preserved.');
       fs.unlinkSync(candidate);
@@ -154,21 +249,24 @@ function originalValue(value){
 function readOriginal(storePath,key){
   const copy=retained(storePath);return copy?originalValue(copy.value.values[key]):null;
 }
-function casOriginal(storePath,key,value,expected){
+function casOriginal(storePath,key,value,expected,token=null){
   if(expected===undefined)throw Error('Original comparison is required');
   if(!value||Object.prototype.toString.call(value)!=='[object Object]'||typeof value.toJSON==='function')throw Error('Original replacement must be a JSON object');
   const copy=retained(storePath);if(!copy)throw Error('No retained original exists');
   if(JSON.stringify(originalValue(copy.value.values[key]))!==JSON.stringify(expected))throw Error('Retained original changed; no data was overwritten.');
   const replacement=typeof copy.value.values[key]==='string'?JSON.stringify(value):value;
   const next={...copy.value,values:{...copy.value.values,[key]:replacement}},bytes=Buffer.from(JSON.stringify(next,null,2)+'\n'),after=hash(bytes);
+  if(token&&!isDeepStrictEqual(copy.database.readWriteToken('value:nownote.history.v1'),token))
+    throw Error('Document journal token changed');
   if(after===copy.digest)return {ok:true};
   const temporary=path.basename(copy.filename)+'.'+randomUUID()+'.tmp';
   const file=copy.database.read(META),pending={...file,original:{required:true,hash:copy.digest,pending:{before:copy.digest,after,temporary}}};
-  copy.database.write(META,pending,file);
+  const prepared=copy.database.commit([{key:META,value:pending,expected:file}],{token,renewToken:Boolean(token)});
   if(hash(fs.readFileSync(copy.filename))!==copy.digest)throw Error('Retained original changed; no data was overwritten.');
   atomic(copy.filename,bytes,path.join(path.dirname(copy.filename),temporary));
-  copy.database.write(META,{...pending,original:{required:true,hash:after,pending:null}},pending);
-  return {ok:true};
+  const completed=copy.database.commit([{key:META,value:{...pending,original:{required:true,hash:after,pending:null}},expected:pending}],
+    {token:prepared.token??null,renewToken:Boolean(token)});
+  return {ok:true,...(completed.token?{token:completed.token}:{})};
 }
 function readKey(storePath,key){return open(storePath).read(`value:${key}`);}
 function readKeyPath(storePath,key,segments,shallow=false){return open(storePath).readPath(`value:${key}`,segments,shallow);}
@@ -176,12 +274,44 @@ function readKeySnapshot(storePath,key){return open(storePath).readSnapshot(`val
 function readKeyCurrent(storePath,key,account){return open(storePath).readCurrent(`value:${key}`,account);}
 function readKeyNote(storePath,key,account,id,stamp){return open(storePath).readNote(`value:${key}`,account,id,stamp);}
 function readKeyHistoryPage(storePath,key,request){return open(storePath).readHistoryPage(`value:${key}`,request);}
-function readKeyWindow(storePath,key,request){return open(storePath).readWindow(`value:${key}`,request);}
+function readKeyWindow(storePath,key,request,{editorOnly=false}={}){
+  const db=open(storePath);
+  if(!editorOnly)return db.readWindow(`value:${key}`,request);
+  if(historyProtocol(storePath)!==2)throw Error('선택 메모는 SQLite v2 저장소에만 지원됩니다.');
+  return db.readWindowV2(`value:${key}`,request,{editorOnly});
+}
 function writeKeyWindow(storePath,key,request,manifest){
   const database=open(storePath),file=database.read(META);
   if(!file.keys.includes(key))throw Error('History storage must be initialized first');
   const next={...file,metadata:{...file.metadata,updatedAt:new Date().toISOString()}};
   return database.writeWindow(`value:${key}`,request,{manifest,additional:[{key:META,expected:file,value:next}]});
+}
+function writeKeyWindowV2(storePath,key,request,token,{editorOnly=false}={}){
+  if(historyProtocol(storePath)!==2)throw Error('Native token protocol is not enabled');
+  const database=open(storePath),file=database.read(META);
+  if(!file.keys.includes(key))throw Error('History storage must be initialized first');
+  const next={...file,metadata:{...file.metadata,updatedAt:new Date().toISOString()}};
+  return database.writeWindowV2(`value:${key}`,request,{token,editorOnly,additional:[{key:META,expected:file,value:next}]});
+}
+function readDesktopReceiveTarget(storePath,{account,id,stamp}){
+  if(historyProtocol(storePath)!==2||typeof stamp!=='string'||!stamp)return {status:'unsupported'};
+  const identity=JSON.parse(account);
+  if(!Array.isArray(identity)||identity.length!==2||!identity.every(value=>typeof value==='string'&&value)
+    ||JSON.stringify(identity)!==account)throw Error('선택 수신 계정을 확인하세요.');
+  const key='value:nownote.history.v1';
+  const snapshot=open(storePath).readWindowV2(key,{account,id},{editorOnly:true,expectedCatalogStamp:stamp});
+  if(!receive.clean(snapshot.window.entry))return {status:'held'};
+  return {status:'ready',account,owner:identity[1],id,snapshot};
+}
+function writeDesktopReceiveTarget(storePath,target,remote){
+  if(target?.status!=='ready')return {status:'held'};
+  const {account,owner,id,snapshot}=target,key='nownote.history.v1';
+  if(open(storePath).journalCatalogStamp(`value:${key}`,account)!==snapshot.catalogStamp)
+    throw Error('수신 전에 메모 또는 저장 기준이 변경되었습니다.');
+  const applied=receive.applyCurrent(snapshot.window.entry,remote,{owner,id});
+  if(applied.status!=='ready')return applied;
+  const receipt=writeKeyWindowV2(storePath,key,{account,id,expected:snapshot.window,next:applied.next},snapshot.token,{editorOnly:true});
+  return {status:'applied',stamp:receipt.catalogStamp};
 }
 function createKeyWindow(storePath,key,request){
   const database=open(storePath),file=database.read(META);
@@ -195,11 +325,26 @@ function writeKeyPath(storePath,key,segments,expected,value,manifest){
   const next={...file,metadata:{...file.metadata,updatedAt:new Date().toISOString()}};
   return database.writePath(`value:${key}`,segments,expected,value,{manifest,additional:[{key:META,expected:file,value:next}]});
 }
-function writeKey(storePath,key,value,expected){
+function writeKeyPathV2(storePath,key,segments,expected,value,token){
+  if(historyProtocol(storePath)!==2)throw Error('Native token protocol is not enabled');
+  const database=open(storePath),file=database.read(META);
+  if(!file.keys.includes(key))throw Error('History storage must be initialized first');
+  const next={...file,metadata:{...file.metadata,updatedAt:new Date().toISOString()}};
+  return database.writePath(`value:${key}`,segments,expected,value,{token,additional:[{key:META,expected:file,value:next}]});
+}
+function writeKey(storePath,key,value,expected,token=null,renewToken=false){
   const database=open(storePath),file=database.read(META);
   const next={...file,metadata:{...file.metadata,updatedAt:new Date().toISOString()},keys:file.keys.includes(key)?file.keys:[...file.keys,key]};
-  const result=database.commit([{key:`value:${key}`,value,expected},{key:META,value:next,expected:file}]);
+  const result=database.commit([{key:`value:${key}`,value,expected},{key:META,value:next,expected:file}],{token,renewToken});
   return {...result,updatedAt:next.metadata.updatedAt};
+}
+function writeHistoryCompanion(storePath,key,value,expected,token){
+  if(!['nownote.web.settings.v1','nownote.web.v1'].includes(key))throw Error('Unsupported journal companion key');
+  const database=open(storePath),journal='value:nownote.history.v1';
+  // Only a current, full grant may follow its own companion transaction.
+  const current=token&&isDeepStrictEqual(database.readWriteToken(journal),token);
+  if(!current||originalState(database.read(META)).pending)return writeKey(storePath,key,value,expected);
+  return writeKey(storePath,key,value,expected,token,true);
 }
 function writeSettings(storePath,request){
   if(!request||Object.keys(request).sort().join(',')!=='expected,next,stamp'||request.expected===undefined
@@ -221,5 +366,18 @@ function update(storePath,transform,expectedHash){
     {key:META,value:{...file,metadata,keys:Object.keys(values)},expected:file}]);
   return snapshot(database);
 }
-function closeAll(){for(const database of databases.values())database.close();databases.clear();}
-module.exports={FORMAT,initialize,read,readKey,readKeyPath,readKeySnapshot,readKeyCurrent,readKeyNote,readKeyHistoryPage,readKeyWindow,writeKeyWindow,createKeyWindow,writeKeyPath,writeKey,writeSettings,readOriginal,casOriginal,info,update,closeAll};
+function closeAll(){for(const database of databases.values())database.close();databases.clear();storageOptions.clear();}
+module.exports={FORMAT,initialize,read,readKey,readKeyPath,readKeySnapshot,readKeyCurrent,readKeyNote,readKeyHistoryPage,readKeyWindow,writeKeyWindow,createKeyWindow,writeKeyPath,writeKey,writeHistoryCompanion,writeSettings,readOriginal,casOriginal,info,update,closeAll,
+  openProductStore,historyProtocol,writeKeyWindowV2,writeKeyPathV2,
+  readDesktopReceiveTarget,writeDesktopReceiveTarget,
+  automaticSyncPlan:(file,key,request)=>open(file).automaticSyncPlan(`value:${key}`,request),
+  selectedAutomaticPlan:(file,key,request)=>open(file).selectedAutomaticPlan(`value:${key}`,request),
+  readDesktopStartup:(file,key,request)=>open(file).readDesktopStartup(`value:${key}`,request),
+  writeDesktopStartup(file,value,grant){
+    const key='nownote.web.v1',expected=open(file).startupWriteBaseline(`value:${key}`,grant);
+    return writeKey(file,key,value,expected,grant);
+  },
+  readJournalCatalog:(file,key,account)=>open(file).readJournalCatalog(`value:${key}`,account),
+  readJournalEditor:(file,key,request)=>open(file).readJournalEditor(`value:${key}`,request),
+  journalCatalogStamp:(file,key,account)=>open(file).journalCatalogStamp(`value:${key}`,account),
+  queryJournalCatalog:(file,key,request)=>open(file).queryJournalCatalog(`value:${key}`,request)};

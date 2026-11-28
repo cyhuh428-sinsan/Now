@@ -1060,6 +1060,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
       ensure,reset,matches:()=>bound===contextKey(),deferred:()=>Boolean(preview),selectable:id=>visible()&&canSelect(id),creatable:canCreate,
       revision:()=>visible()&&preview&&!failed?preview.stamp:null,
       syncSupported:()=>visible()&&preview?.syncSupported===true&&!full&&!loading&&!failed,
+      async receiveSelected(heads,active){
+        const applied=[],held=[];
+        for(const {id,head} of heads){
+          if(!active()||!api.syncSupported()||!canSelect(id)){held.push(id);continue;}
+          const result=await selected(id,store=>store.receiveCurrent(id,head,{active}),true);
+          if(result.status==='applied')applied.push(id);
+          else if(result.status!=='unchanged')held.push(id);
+        }
+        return {applied,held};
+      },
       wikiIndex:()=>visible()&&preview&&!failed&&(preview.wikiIndexSupported!==false||browseIndex?.stamp===preview.stamp)
         ?{projection:'wiki_index_v1',stamp:preview.stamp,ids:copy(preview.wikiIds||[]),...(browseIndex?.stamp===preview.stamp?{lifecycle:copy(browseIndex.lifecycle),blocked:copy(browseIndex.blocked)}:{})}:null,
       prepareWikiIndex(read){
@@ -1141,12 +1151,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
         const targets=ids?[...ids]:Object.keys(preview.notes);
         if(targets.every(canSelect)){
           const generation=epoch,key=bound;
+          const held=[];
           for(const id of targets){
             if(generation!==epoch||key!==contextKey()||!visible())throw stale();
             if(preview.notes[id]?.skipAutomaticSync===true)continue;
-            await selected(id,store=>store.sync({onlyIds:[id]}),true);
+            const outcome=await selected(id,store=>store.sync({onlyIds:[id],automatic:args[0]?.automatic===true}),true);
+            if(outcome?.held?.length)held.push(...outcome.held);
           }
-          return;
+          return {held};
         }
       }
       const id=name==='edit'?args[0]?.local_id:args[0];
@@ -2588,11 +2600,15 @@ globalThis.mountNowLibrary = function mountNowLibrary(api) {
       if (!context().enabled || context().online === false || !readable() || failed) return;
       const ctx = { ...context() }, epoch = generation;
       if (legacyPending()) return;
+      const held=[];
       running = (async () => {
         for (const [id, item] of Object.entries(bucket(ctx)?.notes || {})) {
           if(onlyIds&&!onlyIds.includes(id))continue;
           if (blocked(id)) continue;
           if (!active(ctx, epoch) || failed) return;
+          if(options?.automatic===true&&(item.outbox.some(op=>op.sent)||item.revisions.some(r=>!r.imported&&r.import_request))){
+            held.push(id);continue;
+          }
           if (item.needsBaseline) {
             try {
               let current = null;
@@ -2656,7 +2672,7 @@ globalThis.mountNowLibrary = function mountNowLibrary(api) {
               break;
             }
           }
-          if (!item.outbox.length && !item.dirty && !item.conflict && active(ctx, epoch)) {
+          if (options?.refreshCurrent !== false && !item.outbox.length && !item.dirty && !item.conflict && active(ctx, epoch)) {
             const previousDraft = copy(item.draft);
             try {
               const current = await request(ctx, 'current', 'GET', { local_id: id });
@@ -2671,6 +2687,7 @@ globalThis.mountNowLibrary = function mountNowLibrary(api) {
             }
           }
         }
+        return {held};
       })().finally(() => { running = null; });
       return running;
     }
@@ -2755,6 +2772,16 @@ globalThis.mountNowLibrary = function mountNowLibrary(api) {
     }
     return {
       track, edit, seal, sync, compare, importPending, restore, restoreLocal, bindBaseline, validateImport,
+      async receiveCurrent(id,remote,guard){
+        if(!guard.active()||blocked(id)||failed||legacyPending())return {status:'held'};
+        const ctx=requireWritable(),item=entry(id);
+        const applied=globalThis.NowJournalReceiveRules?.applyCurrent(item,remote,{id,owner:ctx.owner});
+        if(applied?.status!=='ready')return {status:applied?.status||'held'};
+        if(!guard.active())return {status:'held'};
+        Object.assign(item,applied.next);
+        await save(true,guard,id);
+        return {status:'applied'};
+      },
       blocked,
       protectionOperations: () => copy(data?.protection_operations || {}),
       async saveProtection(marker, guard = null) {
@@ -3939,7 +3966,7 @@ globalThis.mountNoteHistory = function mountNoteHistory(api) {
               if (Object.hasOwn(value,'children')) replacement.children = copy(value.children);
               next = put(next,patch.path,replacement);
             }
-            if (!eq(next,current)) { active(ctx,generation); await store.cas(current,next,{ active:() => { active(ctx,generation); return true; } }); active(ctx,generation); }
+            if (!eq(next,current)) { active(ctx,generation); await store.cas(current,next,{ operationId:id, active:() => { active(ctx,generation); return true; } }); active(ctx,generation); }
             const readback = await store.read(); active(ctx,generation);
             knownArchives(readback);
             for (const patch of cacheCleared ? [] : saved.patches) {
@@ -10499,7 +10526,7 @@ globalThis.createLazyWikiView=function createLazyWikiView({contextKey,mount,prep
 /* Shared history initialization; workspace UI and authentication remain with the host. */
 (() => {
   'use strict';
-  async function create({backend,context,request,ready,change,storeChange,legacyStrings=false}){
+  async function create({backend,context,request,ready,change,storeChange,legacyStrings=false,initialCurrent=null}){
     const contextKey=()=>{const ctx=context();return JSON.stringify([NowNoteHistory.key(ctx),ctx.auth,ctx.device,ctx.enabled]);};
     const accountKey=()=>NowNoteHistory.key(context());
     const normalize=snapshot=>{
@@ -10519,7 +10546,8 @@ globalThis.createLazyWikiView=function createLazyWikiView({contextKey,mount,prep
       const snapshot=normalize(await backend.open(guard));
       if(!guard.active())throw Error('저장 계정이 변경되었습니다.');return {snapshot};
     };
-    const history=NowDeferredHistory.create({initial:await readInitial(),context,contextKey,accountKey,
+    const initial=initialCurrent?.account===accountKey()?{preview:initialCurrent}:await readInitial();
+    const history=NowDeferredHistory.create({initial,context,contextKey,accountKey,
       select:backend.select,saveNote:backend.note,selectWindow:backend.selectWindow,saveWindow:backend.noteWindow,createWindow:backend.createWindow,readPage:backend.page,request,ready,change,
       load:async guard=>normalize(await backend.open(guard)),
       build:opened=>{
@@ -10917,8 +10945,8 @@ const WEB_AUTH_ACTIVE_KEY = "nownote.web.auth.active.v1";
 const DESKTOP_STORAGE_KEYS = new Set([STORAGE_KEY, SETTINGS_KEY, "nownote.library.v1", "nownote.history.v1"]);
 const ENCRYPTED_NOTE_PREFIX = "NOW_ENCRYPTED_V1:";
 const ENCRYPTION_ITERATIONS = 210000;
-// #region nownote-only:web 2.4.1 후보 Web 버전 표기
-const APP_VERSION = "2.4.1";
+// #region nownote-only:web 후보 Web 버전 표기
+const APP_VERSION = "2.4.2";
 // #endregion
 
 const LANGUAGES = {

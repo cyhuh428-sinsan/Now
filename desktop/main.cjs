@@ -1,10 +1,15 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, net, shell } = require("electron");
 const path = require("path");
 const fs = require("node:fs");
 const { pathToFileURL } = require("node:url");
 const { resolveDocumentPath, isRelativeDocumentReference } = require("./document-links.cjs");
 const { createVaultService } = require("./vault-service.cjs");
 const documentFile=require('./document-file.cjs');
+const {createMemoCloseGuard}=require('./memo-close.cjs');
+const {createLazyEditSession}=require('./lazy-edit-session.cjs');
+const {createDesktopDeltaReceive,binding:receiveBinding}=require('./desktop-delta-receive.cjs');
+const {utc}=require('./journal-receive.cjs');
+const {createSelectedAutoSync}=require('./selected-auto-sync.cjs');
 const workspaceNavigation=require('./app/workspace-navigation.js');
 
 const APP_TITLE = "NowNote";
@@ -31,10 +36,28 @@ let desktopReady = false;
 const activationPending = new Set();
 let quitting = false;
 const pendingNavigation=new WeakMap();
+const selectedFrames=new WeakSet();
 const primaryInstance = app.requestSingleInstanceLock({workspace:launchWorkspace});
 if (!primaryInstance) app.quit();
 else app.on("second-instance", (_event,_args,_cwd,data) => activateMainWindow(data?.workspace==='wiki'?'wiki':'note'));
-app.on("before-quit", () => { quitting = true; });
+let allowMemoClose=false,allowQuit=false;
+const memoClose=createMemoCloseGuard({
+  resume(sender,quit){
+    if(sender!==mainWindow?.webContents||mainWindow.isDestroyed())return;
+    if(quit){allowQuit=true;app.quit();}
+    else {allowMemoClose=true;mainWindow.close();}
+  },
+  onRejected(sender){
+    quitting=false;
+    if(sender!==mainWindow?.webContents||sender.isDestroyed())return;
+    sender.send('nownote:cancel-close');
+    void dialog.showMessageBox(mainWindow,{type:'warning',message:'편집본 저장을 확인하지 못해 종료하지 않았습니다.',buttons:['확인']});
+  },
+});
+app.on('before-quit',event=>{
+  quitting=true;
+  if(!allowQuit)memoClose.request(mainWindow?.webContents,event,true);
+});
 
 function activateMainWindow(workspace=launchWorkspace) {
   if (quitting) return;
@@ -61,6 +84,13 @@ function assertTrustedStoreFrame(event){
     throw Error('허용되지 않은 저장소 요청입니다.');
 }
 
+function registerMemoCloseHandlers(){
+  const eligible=event=>event.sender===mainWindow?.webContents&&!event.senderFrame?.parent
+    &&event.senderFrame?.url.split('?')[0]===pathToFileURL(APP_INDEX).href;
+  ipcMain.on('nownote:close-listener-ready',event=>{if(eligible(event))memoClose.ready(event.sender);});
+  ipcMain.on('nownote:close-ready',(event,id,saved)=>{if(eligible(event))memoClose.acknowledge(event.sender,id,saved);});
+}
+
 function notifyStoreChanged(sender,key){
   assertRendererStoreKey(key);
   for(const window of BrowserWindow.getAllWindows()){
@@ -75,12 +105,103 @@ function storeMutation(sender,key,action){
 }
 function registerDesktopStorageHandlers() {
   const history=require('./history-session.cjs').createHistorySession(desktopStorePath);
+  const historyKey='nownote.history.v1',settingsKey='nownote.web.settings.v1';
+  const readServer=()=>documentFile.readKeyPath(desktopStorePath(),settingsKey,['server']).value;
+  const catalogStamp=account=>documentFile.journalCatalogStamp(desktopStorePath(),historyKey,account);
+  const readPlan=request=>documentFile.selectedAutomaticPlan(desktopStorePath(),historyKey,request);
+  const request=(url,options)=>net.fetch(url,options);
+  const binding=()=>{
+    const file=desktopStorePath();
+    if(documentFile.historyProtocol(file)!==2)throw Error('기존 메모 화면을 사용합니다.');
+    const server=readServer();
+    if(server?.mode!=='server'||!/^https?:\/\//i.test(server.url||'')
+      ||typeof server.deviceId!=='string'||!server.deviceId||!/^[a-z0-9_-]+$/.test(server.ownerId||'')
+      ||!(server.userToken||server.token))throw Error('기존 메모 화면을 사용합니다.');
+    const autoSync=server.autoSync!==false;
+    if(autoSync&&(!receiveBinding(server)||!utc(server.lastSyncedAt)))throw Error('기존 메모 화면을 사용합니다.');
+    return {account:JSON.stringify([server.url.replace(/\/+$/,''),server.ownerId]),device:server.deviceId,autoSync};
+  };
+  const selected=createLazyEditSession({binding,
+    catalog:account=>documentFile.readJournalCatalog(desktopStorePath(),historyKey,account),
+    read:request=>documentFile.readJournalEditor(desktopStorePath(),historyKey,request),
+    query:request=>documentFile.queryJournalCatalog(desktopStorePath(),historyKey,request),
+    currentStamp:catalogStamp,
+    selectWindow:(sender,request)=>history.selectWindow(sender,request,{editorOnly:true}),
+    writeWindow:(sender,request)=>storeMutation(sender,historyKey,()=>history.noteWindow(sender,request)),
+  });
+  let receiving=null;
+  const receiveDelta=createDesktopDeltaReceive({
+    readServer,
+    isManaged:(account,id)=>documentFile.readKeyPath(desktopStorePath(),historyKey,['contexts',account,'notes',id],true).found===true,
+    request,
+  });
+  const syncHistory=require('./history-session.cjs').createHistorySession(desktopStorePath);
+  const auto=createSelectedAutoSync({readServer,readPlan,currentStamp:catalogStamp,request,receive:receiveDelta,
+    select:(sender,payload)=>syncHistory.selectWindow(sender,payload,{editorOnly:true}),
+    write:(sender,payload)=>storeMutation(sender,historyKey,()=>syncHistory.noteWindow(sender,payload)),
+    readTarget:payload=>documentFile.readDesktopReceiveTarget(desktopStorePath(),payload),
+    writeTarget:(target,head)=>{
+      const receipt=documentFile.writeDesktopReceiveTarget(desktopStorePath(),target,head);
+      if(receipt.status==='applied')notifyStoreChanged(mainWindow.webContents,historyKey);
+      return receipt;
+    },
+  });
+  for(const method of ['plan','open','commit','request','finish','pull'])ipcMain.handle('nownote:selected-auto-'+method,async(event,payload)=>{
+    assertTrustedStoreFrame(event);
+    const {sender,senderFrame}=event;
+    const active=()=>!sender.isDestroyed()&&sender===mainWindow?.webContents&&selectedFrames.has(sender)
+      &&sender.mainFrame===senderFrame&&senderFrame.url.split('?')[0]===pathToFileURL(APP_INDEX).href;
+    try{
+      if(!active()||!binding().autoSync)throw Error('현재 화면의 자동 동기화 설정을 확인하세요.');
+      return {ok:true,value:await auto[method](sender,payload??{},active)};
+    }catch(error){return {ok:false,message:error.message,status:error.status};}
+  });
+  ipcMain.handle('nownote:history-receive-delta',(event,request)=>{
+    assertTrustedStoreFrame(event);
+    if(event.sender!==mainWindow?.webContents||event.senderFrame.url.split('?')[0]!==pathToFileURL(APP_INDEX).href
+      ||selectedFrames.has(event.sender)||documentFile.historyProtocol(desktopStorePath())!==2)return {status:'unavailable'};
+    if(receiving)return {status:'stale'};
+    receiving=receiveDelta(request||{}).finally(()=>{receiving=null;});
+    return receiving;
+  });
+  ipcMain.handle('nownote:history-automatic-plan',(event,request)=>{
+    assertTrustedStoreFrame(event);
+    if(event.sender!==mainWindow?.webContents||event.senderFrame.url.split('?')[0]!==pathToFileURL(APP_INDEX).href
+      ||selectedFrames.has(event.sender)||typeof request?.stamp!=='string'||documentFile.historyProtocol(desktopStorePath())!==2)
+      return {status:'unsupported'};
+    const server=documentFile.readKeyPath(desktopStorePath(),settingsKey,['server']).value;
+    if(server?.mode!=='server'||server.autoSync===false||typeof server.url!=='string'||!server.url
+      ||typeof server.ownerId!=='string'||!server.ownerId||!(server.userToken||server.token))return {status:'stale'};
+    const account=JSON.stringify([server.url.replace(/\/+$/,''),server.ownerId]);
+    if(account!==request.account||server.deviceId!==request.device)return {status:'stale'};
+    return documentFile.automaticSyncPlan(desktopStorePath(),historyKey,{account,stamp:request.stamp});
+  });
+  for(const method of ['catalog','read','prepare','commit','query'])ipcMain.handle('nownote:selected-'+method,(event,request)=>{
+    assertTrustedStoreFrame(event);
+    if(event.sender!==mainWindow?.webContents||event.senderFrame.url.split('?')[0]!==pathToFileURL(APP_INDEX).href)
+      throw Error('현재 메모 창에서만 선택 본문을 사용할 수 있습니다.');
+    if(method==='catalog'){
+      if(pendingNavigation.has(event.sender))return {status:'unsupported'};
+      try{
+        const result=selected.catalog(),{autoSync,account}=binding();
+        if(result.status!=='ready')return result;
+        if(autoSync&&!selectedFrames.has(event.sender)&&readPlan({account,stamp:result.stamp}).status!=='ready')return {status:'unsupported'};
+        selectedFrames.add(event.sender);
+        return {...result,autoSync};
+      }catch{return {status:'unsupported'};}
+    }
+    if(!selectedFrames.has(event.sender))throw Error('목록을 먼저 열어 주세요.');
+    binding();
+    return selected[method](event.sender,request);
+  });
   for(const [route,method]of [['open','open'],['current','current'],['page','page'],['select','select'],['full','full'],['note','note'],['select-window','selectWindow'],['note-window','noteWindow'],['create-window','createWindow']])ipcMain.handle('nownote:history-'+route,(event,payload)=>{
     assertTrustedStoreFrame(event);assertRendererStoreKey('nownote.history.v1');
+    if(selectedFrames.has(event.sender))throw Error('선택 목록은 전체 이력을 바꾸는 데 사용할 수 없습니다.');
     try{return {ok:true,...(['full','note','noteWindow','createWindow'].includes(method)?storeMutation(event.sender,'nownote.history.v1',()=>history[method](event.sender,payload)):history[method](event.sender,payload))};}
     catch(error){return {ok:false,message:error.message,committed:error.committed===true};}
   });
   const snapshots=new WeakMap();
+  const startupGrants=new WeakMap();
   const remember=(sender,key,value)=>{
     if(!snapshots.has(sender))snapshots.set(sender,new Map());
     snapshots.get(sender).set(key,structuredClone(value));
@@ -93,6 +214,7 @@ function registerDesktopStorageHandlers() {
       version: 2,
       workspaces:['note','wiki'],
       historySessions:true,
+      historyProtocol:documentFile.historyProtocol(desktopStorePath()),
       historyWindows:true,
       guardedSettings:true,
       retainedOriginal:store.retainedOriginal,
@@ -100,11 +222,22 @@ function registerDesktopStorageHandlers() {
       keys: store.keys,
     };
   });
+  ipcMain.handle('nownote:desktop-tree-startup',(event,request)=>{
+    assertTrustedStoreFrame(event);
+    if(event.sender!==mainWindow?.webContents||event.senderFrame.url.split('?')[0]!==pathToFileURL(APP_INDEX).href
+      ||selectedFrames.has(event.sender)||snapshots.get(event.sender)?.has('nownote.web.v1')
+      ||typeof request?.account!=='string'||typeof request?.device!=='string'||documentFile.historyProtocol(desktopStorePath())!==2)
+      return {status:'unsupported'};
+    const {grant,...projection}=documentFile.readDesktopStartup(desktopStorePath(),historyKey,request);
+    if(grant)startupGrants.set(event.sender,grant);else startupGrants.delete(event.sender);
+    return projection;
+  });
 
   ipcMain.handle("nownote:desktop-store-read", (event, key) => {
     assertTrustedStoreFrame(event);
     assertRendererStoreKey(key);
     const value=documentFile.readKey(desktopStorePath(),key);
+    if(key==='nownote.web.v1')startupGrants.delete(event.sender);
     remember(event.sender,key,value);return value;
   });
   ipcMain.handle('nownote:desktop-store-read-path',(event,key,segments,shallow=false)=>{
@@ -117,9 +250,23 @@ function registerDesktopStorageHandlers() {
   function writeFrom(event,key,value,options){
     assertTrustedStoreFrame(event);
     assertRendererStoreKey(key);
+    if(selectedFrames.has(event.sender))throw Error('선택 목록은 전체 저장 기준으로 사용할 수 없습니다.');
     const expected=options&&Object.hasOwn(options,'expectedValue')?options.expectedValue:snapshots.get(event.sender)?.get(key);
+    if(expected===undefined&&key==='nownote.web.v1'&&startupGrants.has(event.sender)&&!options){
+      const grant=startupGrants.get(event.sender);
+      let result;
+      try{result=storeMutation(event.sender,key,()=>documentFile.writeDesktopStartup(desktopStorePath(),value,grant));}
+      catch(error){if(error.committed===true)startupGrants.delete(event.sender);throw error;}
+      startupGrants.delete(event.sender);remember(event.sender,key,value);
+      return {ok:true,path:desktopStorePath()+'.sqlite',updatedAt:result.updatedAt};
+    }
     if(expected===undefined)throw Error('저장 기준을 먼저 읽어야 합니다. 원본은 변경하지 않았습니다.');
-    const result=storeMutation(event.sender,key,()=>documentFile.writeKey(desktopStorePath(),key,value,expected));
+    const tokenStorage=documentFile.historyProtocol(desktopStorePath())===2;
+    if(tokenStorage&&key==='nownote.history.v1')throw Error('이력은 판본이 확인된 저장 요청으로만 변경할 수 있습니다.');
+    const result=storeMutation(event.sender,key,()=>tokenStorage&&options?.protectionOperationId!==undefined
+      ?history.writeProtectionCopy(event.sender,key,value,expected,options.protectionOperationId)
+      :tokenStorage&&['nownote.web.v1','nownote.web.settings.v1'].includes(key)
+        ?history.writeCompanion(event.sender,key,value,expected):documentFile.writeKey(desktopStorePath(),key,value,expected));
     remember(event.sender,key,value);return {ok:true,path:desktopStorePath()+'.sqlite',updatedAt:result.updatedAt};
   }
 
@@ -135,9 +282,11 @@ function registerDesktopStorageHandlers() {
     assertTrustedStoreFrame(event);assertRendererStoreKey(key);
     return documentFile.readOriginal(desktopStorePath(),key);
   });
-  ipcMain.handle('nownote:desktop-original-write',(event,key,value,expected)=>{
+  ipcMain.handle('nownote:desktop-original-write',(event,key,value,expected,operationId)=>{
     assertTrustedStoreFrame(event);assertRendererStoreKey(key);
-    return storeMutation(event.sender,key,()=>documentFile.casOriginal(desktopStorePath(),key,value,expected));
+    return storeMutation(event.sender,key,()=>documentFile.historyProtocol(desktopStorePath())===2&&operationId!==undefined
+      ?history.writeProtectionCopy(event.sender,key,value,expected,operationId,{original:true})
+      :documentFile.casOriginal(desktopStorePath(),key,value,expected));
   });
 
   ipcMain.on("nownote:desktop-store-write-sync", (event, key, value, options) => {
@@ -189,6 +338,10 @@ function registerVaultHandlers() {
 function loadAppFile(filePath) {
   const [window] = BrowserWindow.getAllWindows();
   if (window) {
+    if(selectedFrames.has(window.webContents)){
+      window.webContents.send('nownote:selected-open-full',filePath===APP_HELP?'help':'all');
+      return;
+    }
     window.loadFile(filePath);
     window.focus();
   } else {
@@ -222,6 +375,17 @@ function createMainWindow(startFile = APP_INDEX,workspace=launchWorkspace) {
     },
   });
   if(workspace==='wiki')wikiWindow=window;else mainWindow = window;
+  if(workspace==='note'){
+    const sender=window.webContents;
+    window.on('close',event=>{
+      if(allowQuit||allowMemoClose){allowMemoClose=false;return;}
+      memoClose.request(sender,event);
+    });
+    sender.on('did-start-navigation',(details,_url,inPlace,mainFrame)=>{
+      if((details?.isMainFrame??mainFrame)&&!(details?.isInPlace??inPlace)){memoClose.reset(sender);selectedFrames.delete(sender);}
+    });
+    sender.once('destroyed',()=>memoClose.reset(sender));
+  }
   window.on("closed", () => { if (mainWindow === window) mainWindow = null;if(wikiWindow===window)wikiWindow=null; });
 
   window.loadFile(workspace==='wiki'&&startFile===APP_INDEX?APP_WIKI:startFile);
@@ -301,15 +465,26 @@ function createMenu() {
 }
 
 function approveLegacyMigration(evidence){
-  return dialog.showMessageBoxSync({type:'question',title:'NowNote 2.4.1 저장소 전환',
+  return dialog.showMessageBoxSync({type:'question',title:`NowNote ${app.getVersion()} 저장소 전환`,
     message:'기존 자료를 새 저장 형식으로 전환할까요?',
     detail:'원본은 별도 파일로 보존합니다. 전환 후 구버전은 같은 저장소에 쓸 수 없고, 원본으로 되돌리면 이후 변경은 자동 합쳐지지 않습니다.\n\n저장 위치: '+evidence.profileDirectory+'\n자료 크기: '+Math.ceil(evidence.byteLength/1024/1024)+' MiB',
     buttons:['전환하고 계속','취소'],defaultId:1,cancelId:1,noLink:true})===0;
 }
 
+function approveDocumentSchemaUpgrade({filename}){
+  return dialog.showMessageBoxSync({type:'question',title:'NowNote 저장소 형식 이전',
+    message:'이 저장소를 SQLite v2 형식으로 이전할까요?',
+    detail:'메모·수정 이력과 기존 보존 원본은 유지합니다. 이전 후 구버전은 이 저장소를 열어 쓸 수 없습니다.\n\n저장 위치: '+filename,
+    buttons:['이전하고 계속','기존 형식 사용'],defaultId:1,cancelId:1,noLink:true})===0;
+}
+
 if (primaryInstance) app.whenReady().then(() => {
   // Only the actual Electron single-instance owner can publish a storage marker.
-  documentFile.initialize(desktopStorePath(),{syntheticLegacy:process.env.NOWNOTE_SYNTHETIC_MIGRATION==='1',approveLegacy:approveLegacyMigration});
+  documentFile.openProductStore(desktopStorePath(),{profileDirectory:app.getPath('userData'),
+    approveLegacy:approveLegacyMigration,approveUpgrade:approveDocumentSchemaUpgrade,
+    onUpgradeBlocked:message=>dialog.showMessageBoxSync({type:'warning',title:'NowNote 저장소 형식 이전',message,
+      detail:'기존 형식으로 엽니다.',buttons:['확인'],noLink:true})});
+  registerMemoCloseHandlers();
   ipcMain.handle('nownote:open-workspace',(event,workspace,input=null)=>{
     assertTrustedStoreFrame(event);
     if(!['note','wiki'].includes(workspace))throw Error('Invalid workspace');
