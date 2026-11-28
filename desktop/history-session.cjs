@@ -2,7 +2,7 @@ const {randomUUID}=require('node:crypto');
 const file=require('./document-file.cjs');
 const policy=require('./app/journal-writes.js');
 const KEY='nownote.history.v1',same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-const settingsKey='nownote.web.settings.v1';
+const settingsKey='nownote.web.settings.v1',libraryKey='nownote.library.v1';
 const serverBinding=value=>['mode','url','ownerId','deviceId','userToken','token','webSessionToken'].map(key=>value?.server?.[key]??'');
 function createHistorySession(filename){
   const sessions=new WeakMap();
@@ -27,10 +27,21 @@ function createHistorySession(filename){
     writeCompanion(sender,key,next,expected){
       const state=sessions.get(sender);
       const bindingChanged=key===settingsKey&&!same(serverBinding(next),serverBinding(expected));
-      const canRenew=state?.token&&!state.selected&&!bindingChanged
+      const metadataOnly=key===settingsKey||key===libraryKey;
+      const canRenew=state?.token&&(!state.selected||metadataOnly&&!state.selected.editorOnly)&&!bindingChanged
         &&Object.values(state.value?.protection_operations??{}).every(marker=>marker?.phase==='complete');
       if(bindingChanged)sessions.delete(sender);
       const {token,...result}=file.writeHistoryCompanion(filename(),key,next,expected,canRenew?state.token:null);
+      if(token)state.token=token;
+      return result;
+    },
+    saveSettings(sender,request){
+      const state=sessions.get(sender);
+      const bindingChanged=!same(serverBinding(request?.next),serverBinding(request?.expected));
+      const canRenew=state?.token&&!state.selected?.editorOnly&&!bindingChanged
+        &&Object.values(state.value?.protection_operations??{}).every(marker=>marker?.phase==='complete');
+      if(bindingChanged)sessions.delete(sender);
+      const {token,...result}=file.writeSettings(filename(),request,canRenew?state.token:null);
       if(token)state.token=token;
       return result;
     },

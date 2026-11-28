@@ -87,7 +87,23 @@ test('v2 selected memo saves through a main-owned token without replacing hidden
     const stale=select();svc.writeCompanion({},SETTINGS,{theme:'light'},{theme:'dark'});
     const checkpoint=inspection(dbName);
     assert.throws(()=>save(stale),/token changed/);assert.deepEqual(inspection(dbName),checkpoint);
-    assert.ok(save(select()).revision);
+    const sameWindow=select();
+    svc.writeCompanion(sender,SETTINGS,{theme:'system'},{theme:'light'});
+    assert.ok(save(sameWindow).revision);
+    const library='nownote.library.v1',afterSettings=select();
+    const beforeSync=file.readKey(filename,library);
+    // Background library sync used the generic writer, which advances $file without renewing this window.
+    file.writeKey(filename,library,{schema_version:1,contexts:{}},beforeSync);
+    assert.throws(()=>save(afterSettings),/Document journal token changed/);
+    const beforeLibraryWrite=select(),libraryBefore=file.readKey(filename,library);
+    svc.writeCompanion(sender,library,{...libraryBefore,contexts:{qa:{}}},libraryBefore);
+    assert.ok(save(beforeLibraryWrite).revision);
+    const beforeGuardedSettings=select(),settingsBefore=file.readKey(filename,SETTINGS);
+    svc.saveSettings(sender,{stamp:beforeGuardedSettings.stamp,expected:settingsBefore,next:{...settingsBefore,fontSize:'small'}});
+    assert.ok(save(beforeGuardedSettings).revision);
+    const beforeAnotherWindow=select(),currentLibrary=file.readKey(filename,library);
+    svc.writeCompanion({},library,{...currentLibrary,contexts:{other:{}}},currentLibrary);
+    assert.throws(()=>save(beforeAnotherWindow),/Document journal token changed/);
     const saved=file.readKey(filename,KEY).contexts[account].notes[id];
     assert.equal(saved.draft.content,'after');assert.deepEqual(saved.revisions,revisions);
   },initial);

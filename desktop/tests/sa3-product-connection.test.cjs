@@ -61,9 +61,21 @@ test('a chosen recovery must preserve the current request before the guard permi
     guard.acknowledge(sender,id,true);guard.acknowledgeRecovery(sender,first,'durable');
     assert.deepEqual(resumes,[]);
     guard.acknowledgeRecovery(sender,id,draft);
+    await Promise.resolve();
   }
   assert.deepEqual(canceled,['continue','unpreserved']);
   assert.deepEqual(writes,['failed','durable']);assert.deepEqual(resumes,[[sender,true]]);
+});
+
+test('explicit exit closes without a recovery receipt, including after recovery times out',async()=>{
+  const sender={send(){}},resumes=[],event={preventDefault(){}};
+  for(const decision of ['exit',true]){
+    const guard=createMemoCloseGuard({timeoutMs:10,onRejected:()=>decision,onUnpreserved:()=>true,
+      resume:(_sender,quit)=>resumes.push(quit),preserve:()=>assert.fail('Recovery was never acknowledged')});
+    guard.ready(sender);guard.request(sender,event,true);
+    await new Promise(resolve=>setTimeout(resolve,40));
+  }
+  assert.deepEqual(resumes,[true,true]);
 });
 
 test('the selected editor closes after local flush even if the sync promise never settles',async()=>{
@@ -73,7 +85,7 @@ test('the selected editor closes after local flush even if the sync promise neve
   assert(flush&&close);
   let handler,saved=0,thenCalled=0;
   const box={clearTimeout,timer:null,composing:false,leaving:false,paint:()=>{},scheduleSync:()=>{},
-    syncFlight:{then(){thenCalled++;}},selection:{state:()=>'ready',view:()=>({id:'qa'}),flush:async()=>{saved++;return true;}},
+    syncFlight:{then(){thenCalled++;}},selection:{state:()=>'ready',pending:()=>true,view:()=>({id:'qa'}),flush:async()=>{saved++;return true;}},
     window:{nownoteDesktop:{onPrepareClose(prepare){handler=prepare;}}}};
   vm.runInNewContext(flush+'\n'+close,box);
   assert.equal(await handler(),true);assert.equal(saved,1);assert.equal(thenCalled,0);

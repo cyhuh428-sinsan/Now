@@ -204,7 +204,7 @@
     window.nownoteDesktop.onWorkspaceNavigation(()=>{void toFull();});
     window.nownoteDesktop.onPrepareClose(async()=>{
       if(composing||leaving)return false;
-      leaving=true;paint();return flush({waitForSync:false});
+      leaving=true;paint();return !selection.pending()||flush({waitForSync:false});
     },()=>{leaving=false;paint();scheduleSync(0);},()=>{
       const note=selection.view();
       if(composing||!note||note.readOnly||!recoveryScope)return null;

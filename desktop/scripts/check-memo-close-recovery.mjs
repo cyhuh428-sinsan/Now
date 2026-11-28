@@ -35,7 +35,7 @@ dialog.showMessageBox=(window,options)=>{
   if(options?.buttons?.[1]!=='복구 사본 보전 후 종료')return original(window,options);
   const count=fs.existsSync(choices)?fs.readFileSync(choices,'utf8').trim().split('\\n').length:0;
   fs.appendFileSync(choices,JSON.stringify({buttons:options.buttons,defaultId:options.defaultId,cancelId:options.cancelId})+'\\n');
-  return Promise.resolve({response:count===0?0:1});
+  return Promise.resolve({response:[0,1,2][count]??0});
 };
 app.whenReady().then(()=>session.defaultSession.webRequest.onBeforeRequest((details,callback)=>callback({cancel:!details.url.startsWith('file:')})));
 const Module=require('node:module');
@@ -92,6 +92,20 @@ async function exitNormally(instance){
 let instance;
 try{
   instance=await launch();
+  const companion=await evaluate(instance.page,`(async()=>{
+    const storage=window.nownoteDesktop.storage,key='nownote.library.v1';
+    await settingsSaveTail;await noteHistory.localIdle();
+    const opened=await storage.history.open();
+    const current=await storage.read(key);
+    const saved=await storage.write(key,{schema_version:1,contexts:{qa:{}}},{expectedValue:current});
+    const journal=await storage.history.full({revision:opened.revision,next:opened.value});
+    return {opened:opened.ok,library:saved.ok,journal:journal.ok};
+  })()`);
+  assert.deepEqual(companion,{opened:true,library:true,journal:true});
+  await evaluate(instance.page,`(noteHistoryLastError='Document journal token changed',true)`);
+  await close(instance);await exitNormally(instance);instance=null;
+  await assert.rejects(fs.access(choices));
+  instance=await launch();
   const page=instance.page;
   const noteId=await evaluate(page,`(()=>{document.getElementById('addRootBtn').click();const title=document.getElementById('treeTitleInput');title.value=${JSON.stringify(title)};title.dispatchEvent(new Event('input',{bubbles:true}));return getSelectedTreeNode().id;})()`);
   assert(noteId);
@@ -126,8 +140,12 @@ try{
   await close(instance);await exitNormally(instance);instance=null;
   instance=await launch();
   assert.equal(await evaluate(instance.page,`findTreeNode(state.data.tree,${JSON.stringify(noteId)})?.content`),value);
+  await evaluate(instance.page,`(()=>{document.querySelector('dialog[data-ready] button')?.click();selectTreeNode(${JSON.stringify(noteId)});persist=()=>{desktopFailedWrites.add(STORAGE_KEY);};return true;})()`);
+  await evaluate(instance.page,setContent('Synthetic unsaved discard'));
   await close(instance);await exitNormally(instance);instance=null;
-  const result={continuedWithDraft:true,confirmedRecoveryBeforeNormalExit:true,reviewedAfterRestart:true,ciphertextOnly:true,otherScopeIsolated:true,originalUnchangedBeforeManualRestore:true,manualRestorePersistedAfterRestart:true,normalCloseWhileSyncIdleUnresolved:true};
+  const finalPrompts=(await fs.readFile(choices,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  assert.equal(finalPrompts.length,3);assert.equal(finalPrompts[2].buttons[2],'그래도 종료');
+  const result={sameWindowBackgroundLibraryWriteKeptJournalGrant:true,untouchedWithBackgroundErrorClosedWithoutPrompt:true,explicitExitWithFailedSave:true,continuedWithDraft:true,confirmedRecoveryBeforeNormalExit:true,reviewedAfterRestart:true,ciphertextOnly:true,otherScopeIsolated:true,originalUnchangedBeforeManualRestore:true,manualRestorePersistedAfterRestart:true,normalCloseWhileSyncIdleUnresolved:true};
   await fs.writeFile(path.join(run,'result.json'),JSON.stringify(result,null,2));
   console.log(JSON.stringify({run,...result}));
 } finally {

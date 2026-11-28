@@ -16858,7 +16858,7 @@ async function historyPersistence() {
   return NowHistoryPersistence.create({native:isDesktopClient()?window.nownoteDesktop.storage:null,
     browser:browserHistoryStorage,readLegacy:()=>readStorage(NOTE_HISTORY_KEY),key:NOTE_HISTORY_KEY});
 }
-let desktopClosePreparing=false,desktopCloseDraftScope=null,desktopCloseDraftOverflow=false;
+let desktopClosePreparing=false,desktopCloseDraftScope=null,desktopCloseDraftOverflow=false,desktopCloseUserActivity=false;
 const desktopCloseDrafts=new Map();
 function desktopCloseScope(){return window.NowCloseRecovery?.scope(state.settings.server);}
 function trackDesktopCloseDraft(id,title,content){
@@ -16889,6 +16889,9 @@ async function prepareDesktopMemoClose(){
   if([elements.treeTitleInput,elements.treeContent,elements.dailyContent,elements.worklogContent]
     .some(editor=>editor&&isEditorComposing(editor)))return false;
   desktopClosePreparing=true;document.body.inert=true;
+  // Startup diagnostics and background sync errors are not unsaved edits from this session.
+  if(!desktopCloseUserActivity&&!desktopCloseDrafts.size&&!protectionApplying&&!vaultHistoryApplying
+    &&!encryptedSaveTimers.size&&!encryptedSaveFailures.size)return true;
   try{
     for(;;){
       const capture=noteHistoryCaptureChain,settings=settingsSaveTail;
@@ -17362,9 +17365,15 @@ async function initializeApp() {
   initializeBlockReferences();
   applyLanguageQueryOverride();
   initializeLiveMemoEditor();
-  if(isDesktopClient())window.nownoteDesktop.onPrepareClose?.(prepareDesktopMemoClose,()=>{
-    desktopClosePreparing=false;document.body.inert=false;scheduleServerSync();
-  },desktopCloseRecoveryDraft);
+  if(isDesktopClient()){
+    for(const name of ['pointerdown','input','change','paste','drop','keydown'])document.addEventListener(name,event=>{
+      if(event.isTrusted&&!(name==='keydown'&&(['Alt','F4','Control','Shift','Meta'].includes(event.key))))desktopCloseUserActivity=true;
+    },true);
+    window.addEventListener('nownote:menu-command',()=>{desktopCloseUserActivity=true;});
+    window.nownoteDesktop.onPrepareClose?.(prepareDesktopMemoClose,()=>{
+      desktopClosePreparing=false;document.body.inert=false;scheduleServerSync();
+    },desktopCloseRecoveryDraft);
+  }
   bindEvents();
   initializeTreeHighlightOverlay();
   initializeBlockSelectionSetting();

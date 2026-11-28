@@ -62,16 +62,23 @@ const memoClose=createMemoCloseGuard({
     if(sender!==mainWindow?.webContents||sender.isDestroyed())return false;
     const answer=await dialog.showMessageBox(mainWindow,{type:'question',
       message:'편집본의 로컬 저장을 확인하지 못했습니다.',
-      detail:'복구 사본의 저장까지 확인되어야 종료합니다. 사본을 안전하게 만들 수 없으면 편집 창을 유지합니다.',
-      buttons:['계속 편집','복구 사본 보전 후 종료'],defaultId:0,cancelId:0,noLink:true});
+      detail:'그래도 종료하면 이번에 저장하지 못한 변경을 잃을 수 있습니다.',
+      buttons:['계속 편집','복구 사본 보전 후 종료','그래도 종료'],defaultId:0,cancelId:0,noLink:true});
+    return answer.response===2?'exit':answer.response===1;
+  },
+  async onUnpreserved(sender){
+    if(sender!==mainWindow?.webContents||sender.isDestroyed())return false;
+    const answer=await dialog.showMessageBox(mainWindow,{type:'warning',
+      message:'복구 사본을 안전하게 보전하지 못했습니다.',
+      detail:'저장하지 못한 변경을 잃을 수 있습니다. 그래도 앱을 닫으시겠습니까?',
+      buttons:['계속 편집','그래도 종료'],defaultId:0,cancelId:0,noLink:true});
     return answer.response===1;
   },
   preserve:draft=>closeRecovery.preserve(draft),
-  onCanceled(sender,reason){
+  onCanceled(sender){
     quitting=false;
     if(sender!==mainWindow?.webContents||sender.isDestroyed())return;
     sender.send('nownote:cancel-close');
-    if(reason==='unpreserved')void dialog.showMessageBox(mainWindow,{type:'warning',message:'복구 사본을 안전하게 보전하지 못해 종료하지 않았습니다.',buttons:['확인']});
   },
 });
 app.on('before-quit',event=>{
@@ -288,7 +295,7 @@ function registerDesktopStorageHandlers() {
     if(tokenStorage&&key==='nownote.history.v1')throw Error('이력은 판본이 확인된 저장 요청으로만 변경할 수 있습니다.');
     const result=storeMutation(event.sender,key,()=>tokenStorage&&options?.protectionOperationId!==undefined
       ?history.writeProtectionCopy(event.sender,key,value,expected,options.protectionOperationId)
-      :tokenStorage&&['nownote.web.v1','nownote.web.settings.v1'].includes(key)
+      :tokenStorage&&['nownote.web.v1','nownote.web.settings.v1','nownote.library.v1'].includes(key)
         ?history.writeCompanion(event.sender,key,value,expected):documentFile.writeKey(desktopStorePath(),key,value,expected));
     remember(event.sender,key,value);return {ok:true,path:desktopStorePath()+'.sqlite',updatedAt:result.updatedAt};
   }
@@ -298,7 +305,7 @@ function registerDesktopStorageHandlers() {
     assertTrustedStoreFrame(event);
     const key='nownote.web.settings.v1',expected=snapshots.get(event.sender)?.get(key);
     if(expected===undefined||JSON.stringify(expected)!==JSON.stringify(request?.expected))throw Error('Settings baseline changed');
-    const result=storeMutation(event.sender,key,()=>documentFile.writeSettings(desktopStorePath(),request));
+    const result=storeMutation(event.sender,key,()=>history.saveSettings(event.sender,request));
     remember(event.sender,key,request.next);return result;
   });
   ipcMain.handle('nownote:desktop-original-read',(event,key)=>{
