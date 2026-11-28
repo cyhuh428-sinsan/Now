@@ -384,7 +384,7 @@
               if (Object.hasOwn(value,'children')) replacement.children = copy(value.children);
               next = put(next,patch.path,replacement);
             }
-            if (!eq(next,current)) { active(ctx,generation); await store.cas(current,next,{ active:() => { active(ctx,generation); return true; } }); active(ctx,generation); }
+            if (!eq(next,current)) { active(ctx,generation); await store.cas(current,next,{ operationId:id, active:() => { active(ctx,generation); return true; } }); active(ctx,generation); }
             const readback = await store.read(); active(ctx,generation);
             knownArchives(readback);
             for (const patch of cacheCleared ? [] : saved.patches) {

@@ -1,7 +1,7 @@
 /* Shared history initialization; workspace UI and authentication remain with the host. */
 (() => {
   'use strict';
-  async function create({backend,context,request,ready,change,storeChange,legacyStrings=false}){
+  async function create({backend,context,request,ready,change,storeChange,legacyStrings=false,initialCurrent=null}){
     const contextKey=()=>{const ctx=context();return JSON.stringify([NowNoteHistory.key(ctx),ctx.auth,ctx.device,ctx.enabled]);};
     const accountKey=()=>NowNoteHistory.key(context());
     const normalize=snapshot=>{
@@ -21,7 +21,8 @@
       const snapshot=normalize(await backend.open(guard));
       if(!guard.active())throw Error('저장 계정이 변경되었습니다.');return {snapshot};
     };
-    const history=NowDeferredHistory.create({initial:await readInitial(),context,contextKey,accountKey,
+    const initial=initialCurrent?.account===accountKey()?{preview:initialCurrent}:await readInitial();
+    const history=NowDeferredHistory.create({initial,context,contextKey,accountKey,
       select:backend.select,saveNote:backend.note,selectWindow:backend.selectWindow,saveWindow:backend.noteWindow,createWindow:backend.createWindow,readPage:backend.page,request,ready,change,
       load:async guard=>normalize(await backend.open(guard)),
       build:opened=>{

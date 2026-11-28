@@ -1060,6 +1060,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
       ensure,reset,matches:()=>bound===contextKey(),deferred:()=>Boolean(preview),selectable:id=>visible()&&canSelect(id),creatable:canCreate,
       revision:()=>visible()&&preview&&!failed?preview.stamp:null,
       syncSupported:()=>visible()&&preview?.syncSupported===true&&!full&&!loading&&!failed,
+      async receiveSelected(heads,active){
+        const applied=[],held=[];
+        for(const {id,head} of heads){
+          if(!active()||!api.syncSupported()||!canSelect(id)){held.push(id);continue;}
+          const result=await selected(id,store=>store.receiveCurrent(id,head,{active}),true);
+          if(result.status==='applied')applied.push(id);
+          else if(result.status!=='unchanged')held.push(id);
+        }
+        return {applied,held};
+      },
       wikiIndex:()=>visible()&&preview&&!failed&&(preview.wikiIndexSupported!==false||browseIndex?.stamp===preview.stamp)
         ?{projection:'wiki_index_v1',stamp:preview.stamp,ids:copy(preview.wikiIds||[]),...(browseIndex?.stamp===preview.stamp?{lifecycle:copy(browseIndex.lifecycle),blocked:copy(browseIndex.blocked)}:{})}:null,
       prepareWikiIndex(read){
@@ -1141,12 +1151,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
         const targets=ids?[...ids]:Object.keys(preview.notes);
         if(targets.every(canSelect)){
           const generation=epoch,key=bound;
+          const held=[];
           for(const id of targets){
             if(generation!==epoch||key!==contextKey()||!visible())throw stale();
             if(preview.notes[id]?.skipAutomaticSync===true)continue;
-            await selected(id,store=>store.sync({onlyIds:[id]}),true);
+            const outcome=await selected(id,store=>store.sync({onlyIds:[id],automatic:args[0]?.automatic===true}),true);
+            if(outcome?.held?.length)held.push(...outcome.held);
           }
-          return;
+          return {held};
         }
       }
       const id=name==='edit'?args[0]?.local_id:args[0];
@@ -2588,11 +2600,15 @@ globalThis.mountNowLibrary = function mountNowLibrary(api) {
       if (!context().enabled || context().online === false || !readable() || failed) return;
       const ctx = { ...context() }, epoch = generation;
       if (legacyPending()) return;
+      const held=[];
       running = (async () => {
         for (const [id, item] of Object.entries(bucket(ctx)?.notes || {})) {
           if(onlyIds&&!onlyIds.includes(id))continue;
           if (blocked(id)) continue;
           if (!active(ctx, epoch) || failed) return;
+          if(options?.automatic===true&&(item.outbox.some(op=>op.sent)||item.revisions.some(r=>!r.imported&&r.import_request))){
+            held.push(id);continue;
+          }
           if (item.needsBaseline) {
             try {
               let current = null;
@@ -2656,7 +2672,7 @@ globalThis.mountNowLibrary = function mountNowLibrary(api) {
               break;
             }
           }
-          if (!item.outbox.length && !item.dirty && !item.conflict && active(ctx, epoch)) {
+          if (options?.refreshCurrent !== false && !item.outbox.length && !item.dirty && !item.conflict && active(ctx, epoch)) {
             const previousDraft = copy(item.draft);
             try {
               const current = await request(ctx, 'current', 'GET', { local_id: id });
@@ -2671,6 +2687,7 @@ globalThis.mountNowLibrary = function mountNowLibrary(api) {
             }
           }
         }
+        return {held};
       })().finally(() => { running = null; });
       return running;
     }
@@ -2755,6 +2772,16 @@ globalThis.mountNowLibrary = function mountNowLibrary(api) {
     }
     return {
       track, edit, seal, sync, compare, importPending, restore, restoreLocal, bindBaseline, validateImport,
+      async receiveCurrent(id,remote,guard){
+        if(!guard.active()||blocked(id)||failed||legacyPending())return {status:'held'};
+        const ctx=requireWritable(),item=entry(id);
+        const applied=globalThis.NowJournalReceiveRules?.applyCurrent(item,remote,{id,owner:ctx.owner});
+        if(applied?.status!=='ready')return {status:applied?.status||'held'};
+        if(!guard.active())return {status:'held'};
+        Object.assign(item,applied.next);
+        await save(true,guard,id);
+        return {status:'applied'};
+      },
       blocked,
       protectionOperations: () => copy(data?.protection_operations || {}),
       async saveProtection(marker, guard = null) {
@@ -3939,7 +3966,7 @@ globalThis.mountNoteHistory = function mountNoteHistory(api) {
               if (Object.hasOwn(value,'children')) replacement.children = copy(value.children);
               next = put(next,patch.path,replacement);
             }
-            if (!eq(next,current)) { active(ctx,generation); await store.cas(current,next,{ active:() => { active(ctx,generation); return true; } }); active(ctx,generation); }
+            if (!eq(next,current)) { active(ctx,generation); await store.cas(current,next,{ operationId:id, active:() => { active(ctx,generation); return true; } }); active(ctx,generation); }
             const readback = await store.read(); active(ctx,generation);
             knownArchives(readback);
             for (const patch of cacheCleared ? [] : saved.patches) {
@@ -10499,7 +10526,7 @@ globalThis.createLazyWikiView=function createLazyWikiView({contextKey,mount,prep
 /* Shared history initialization; workspace UI and authentication remain with the host. */
 (() => {
   'use strict';
-  async function create({backend,context,request,ready,change,storeChange,legacyStrings=false}){
+  async function create({backend,context,request,ready,change,storeChange,legacyStrings=false,initialCurrent=null}){
     const contextKey=()=>{const ctx=context();return JSON.stringify([NowNoteHistory.key(ctx),ctx.auth,ctx.device,ctx.enabled]);};
     const accountKey=()=>NowNoteHistory.key(context());
     const normalize=snapshot=>{
@@ -10519,7 +10546,8 @@ globalThis.createLazyWikiView=function createLazyWikiView({contextKey,mount,prep
       const snapshot=normalize(await backend.open(guard));
       if(!guard.active())throw Error('저장 계정이 변경되었습니다.');return {snapshot};
     };
-    const history=NowDeferredHistory.create({initial:await readInitial(),context,contextKey,accountKey,
+    const initial=initialCurrent?.account===accountKey()?{preview:initialCurrent}:await readInitial();
+    const history=NowDeferredHistory.create({initial,context,contextKey,accountKey,
       select:backend.select,saveNote:backend.note,selectWindow:backend.selectWindow,saveWindow:backend.noteWindow,createWindow:backend.createWindow,readPage:backend.page,request,ready,change,
       load:async guard=>normalize(await backend.open(guard)),
       build:opened=>{
@@ -10917,8 +10945,8 @@ const WEB_AUTH_ACTIVE_KEY = "nownote.web.auth.active.v1";
 const DESKTOP_STORAGE_KEYS = new Set([STORAGE_KEY, SETTINGS_KEY, "nownote.library.v1", "nownote.history.v1"]);
 const ENCRYPTED_NOTE_PREFIX = "NOW_ENCRYPTED_V1:";
 const ENCRYPTION_ITERATIONS = 210000;
-// #region nownote-only:desktop 2.4.1 후보 설치형 버전 표기
-const APP_VERSION = "2.4.1";
+// #region nownote-only:desktop 후보 설치형 버전 표기
+const APP_VERSION = "2.4.2";
 // #endregion
 
 const LANGUAGES = {
@@ -13420,6 +13448,8 @@ let worklogMailRecipients = [];
 let captureSketchDirty = false;
 const unlockedEncryptedNotes = new Map();
 const encryptedSaveTimers = new Map();
+const encryptedSaveFailures = new Set();
+const desktopFailedWrites = new Set();
 const messengerAttachmentPreviewCache = new Map();
 const noteAttachmentImageCache = new Map();
 
@@ -15706,7 +15736,8 @@ function protectionStorageAdapters() {
       const active = guard?.active || (() => true);
       if (!active()) throw new Error("저장 인증 상태가 변경되었습니다.");
       if (isDesktopClient() && !fallback) {
-        const result = await window.nownoteDesktop.storage.write(key,next,{ expectedValue: expected });
+        const result = await window.nownoteDesktop.storage.write(key,next,{ expectedValue: expected,
+          ...(guard?.operationId ? { protectionOperationId: guard.operationId } : {}) });
         if (!result?.ok) throw new Error(result?.error || "보호 적용 저장 실패");
       } else if (!isDesktopClient() && key === NOTE_HISTORY_KEY) {
         await browserHistoryStorage().casLegacy(expected,next,guard);
@@ -15737,7 +15768,7 @@ function protectionStorageAdapters() {
       read:()=>original.read(key),
       async cas(expected,next,guard){
         if(guard?.active&&!guard.active())throw Error('저장 인증 상태가 변경되었습니다.');
-        const saved=await original.cas(key,next,expected);
+        const saved=await original.cas(key,next,expected,guard?.operationId);
         if(!saved?.ok)throw Error('보관 원본 보호 저장을 확인하지 못했습니다.');
         if(guard?.active&&!guard.active())throw Error('저장 인증 상태가 변경되었습니다.');
       },
@@ -16825,10 +16856,27 @@ async function historyPersistence() {
   return NowHistoryPersistence.create({native:isDesktopClient()?window.nownoteDesktop.storage:null,
     browser:browserHistoryStorage,readLegacy:()=>readStorage(NOTE_HISTORY_KEY),key:NOTE_HISTORY_KEY});
 }
-async function initializeNoteHistory() {
+async function prepareDesktopMemoClose(){
+  if([elements.treeTitleInput,elements.treeContent,elements.dailyContent,elements.worklogContent]
+    .some(editor=>editor&&isEditorComposing(editor)))return false;
+  document.body.inert=true;
+  try{
+    for(;;){
+      const capture=noteHistoryCaptureChain,settings=settingsSaveTail;
+      await capture;
+      await noteHistory?.idle?.();
+      const pending=[...storagePendingWrites];
+      await Promise.all(pending);
+      if(capture===noteHistoryCaptureChain&&settings===settingsSaveTail&&!storagePendingWrites.size)break;
+    }
+    return !noteHistoryLastError&&!noteHistory?.failure()&&!settingsSaveFailed&&!desktopFailedWrites.size
+      &&!encryptedSaveTimers.size&&!encryptedSaveFailures.size&&!protectionApplying&&!vaultHistoryApplying;
+  }catch{return false;}
+}
+async function initializeNoteHistory(initialCurrent=null) {
   noteHistoryProjectionScope = NowNoteHistory.key(noteHistoryContext());
   const backend=await historyPersistence();
-  const runtime=await NowHistoryClient.create({backend,context:noteHistoryContext,request:noteHistoryRequest,
+  const runtime=await NowHistoryClient.create({backend,context:noteHistoryContext,request:noteHistoryRequest,initialCurrent,
     legacyStrings:isDesktopClient(),ready:finishNoteHistoryBootstrap,
     change:error=>{renderSyncStatusIndicator(state.settings.server,"bad");showNotice(error.message,"error");},
     storeChange:()=>renderSyncStatusIndicator(state.settings.server,state.settings.server.lastStatus)});
@@ -16911,7 +16959,7 @@ async function initializeNoteHistory() {
   });
   finishNoteHistoryBootstrap();
   initializeNoteProtection();
-  if (!isHostedWebClient()) await noteHistoryController.resume();
+  if (!isHostedWebClient()) await noteHistoryController.resume({renderView:!isDesktopClient()});
 }
 
 
@@ -17266,14 +17314,26 @@ function initializeWikiNotebook(){
 
 async function initializeApp() {
   bindHostedAuthEvents();
-  await load();
-  await loadSettings();
+  const startupApi=isDesktopClient()?window.nownoteDesktop.storage.treeStartup:null;
+  let startup=null;
+  if(startupApi){
+    await loadSettings();
+    const ctx=noteHistoryContext(),account=NowNoteHistory.key(ctx);
+    if(state.settings.server.mode==='server'&&state.settings.server.autoSync!==false){
+      try{startup=NowDesktopTreeStartup.hydrate(await startupApi({account,device:ctx.device}),account);}catch{}
+    }
+    await load(startup?.data);
+  }else{
+    await load();
+    await loadSettings();
+  }
   await initializeLibrary();
-  await initializeNoteHistory();
+  await initializeNoteHistory(startup?.current);
   initializeWikiNotebook();
   initializeBlockReferences();
   applyLanguageQueryOverride();
   initializeLiveMemoEditor();
+  if(isDesktopClient())window.nownoteDesktop.onPrepareClose?.(prepareDesktopMemoClose,()=>{document.body.inert=false;});
   bindEvents();
   initializeTreeHighlightOverlay();
   initializeBlockSelectionSetting();
@@ -17281,7 +17341,7 @@ async function initializeApp() {
   initializeTreeDropImport();
   await refreshDesktopStorageInfo();
   renderSettings();
-  applySettings();
+  applySettings({renderTreeView:!isDesktopClient()});
   if (isHostedWebClient()) {
     const authenticated = await initializeHostedWebClient();
     if (!authenticated) {noteHistoryStartupReady=true;return;}
@@ -17330,7 +17390,93 @@ async function applyWorkspaceNavigation(){
 
 window.nownoteDesktop?.onWorkspaceNavigation?.(()=>{if(noteHistoryStartupReady)applyWorkspaceNavigation();});
 
-initializeApp().catch(() => {
+async function startMemoApp(){
+  const params=new URLSearchParams(location.search),native=window.nownoteDesktop?.selectedNotes;
+  if(isDesktopClient()&&native&&params.get('workspace')!=='wiki'&&params.get('memoView')!=='full'){
+    const catalogue=await native.catalog();
+    if(catalogue.status==='ready'){
+      const openFull=(action,id)=>{
+        if(action==='help'){location.replace(new URL('./help.html',location.href).href);return;}
+        const url=new URL(location.href);url.searchParams.set('memoView','full');
+        if(action!=='all')url.searchParams.set('memoAction',action);
+        if(id)url.searchParams.set('memoSelection',id);
+        location.replace(url.href);
+      };
+      try{
+        await loadSettings();
+        const theme=state.settings.theme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):state.settings.theme;
+        Object.assign(document.documentElement.dataset,{theme,client:'desktop',editor:state.settings.wideEditor?'wide':'normal',
+          treePanel:state.settings.treePanelCollapsed?'collapsed':'open',sidebar:state.settings.sidebarCollapsed?'collapsed':'open',
+          railMode:state.settings.railMode,fontSize:state.settings.fontSize,lineHeight:state.settings.lineHeight,
+          backlinks:state.settings.showBacklinks?'show':'hide'});
+        document.documentElement.style.setProperty('--blue',(ACCENTS.find(item=>item.id===state.settings.accent)||ACCENTS[0]).value);
+        applyMarkdownColors(theme);
+        const auto=window.nownoteDesktop.selectedAuto;
+        async function call(method,payload){
+          const result=await auto[method](payload);
+          if(!result.ok)throw Object.assign(Error(result.message),{status:result.status});
+          return result.value;
+        }
+        async function syncSelected(stamp){
+          const plan=await call('plan',{stamp});
+          if(plan.status!=='ready')throw Error('동기화 기준을 확인하지 못했습니다.');
+          const held=new Set(plan.held);
+          for(const id of plan.ids.slice(0,30)){
+            try{
+              const {account,device,entry,revision:opened}=await call('open',{id,stamp});
+              const [url,owner]=JSON.parse(account);
+              const context=()=>({url,owner,device,enabled:true,online:navigator.onLine});
+              let revision=opened;
+              const store=NowNoteHistory.create({initial:{schema_version:1,contexts:{[account]:{notes:{[id]:entry}}}},context,
+                request:(_ctx,route,method,body)=>call('request',{id,revision,route,method,body}),
+                write:async value=>{
+                  const receipt=await call('commit',{id,revision,next:value.contexts[account].notes[id]});
+                  ({revision,stamp}=receipt);
+                }});
+              await store.seal(id);
+              await store.sync({onlyIds:[id],automatic:true,refreshCurrent:false});
+              await store.idle();
+              const current=store.currentView(id);
+              if(store.failure()||current?.error||current?.conflicted||current?.pending||current?.dirty)held.add(id);
+            }finally{await call('finish');}
+          }
+          const delta=await call('pull',{stamp});
+          return {stamp:delta.stamp,held:[...new Set([...held,...delta.held])]};
+        }
+        window.NowSelectedNoteView.mount({native,catalogue,openFull,revealRow:revealVirtualTreeRow,
+          sync:catalogue.autoSync&&auto?syncSelected:null,
+          drawRows(roots,expanded,renderRow){
+            installVirtualTreeWindow({...buildTreeWindowRows(roots,expanded),renderRow},elements.treePanel.scrollTop,elements.treePanel.scrollLeft);
+          },
+          async saveDraft(request,prepared){
+            const [url,owner]=JSON.parse(prepared.account),id=request.id;
+            const context=()=>({url,owner,device:prepared.device,enabled:true,online:false});
+            const draft={...prepared.entry.draft,...request.changes,client_updated_at:new Date().toISOString()};
+            if(Object.hasOwn(request.changes,'content'))draft.tags=extractTags(draft.content).join(',');
+            let receipt;
+            const store=NowNoteHistory.create({initial:{schema_version:1,contexts:{[prepared.account]:{notes:{[id]:prepared.entry}}}},context,
+              write:async value=>{receipt=await native.commit({id,lease:request.lease,next:value.contexts[prepared.account].notes[id]});}});
+            await store.edit(draft);await store.idle();
+            if(!receipt||store.failure())throw Error('선택 메모 저장이 확인되지 않았습니다.');
+            return receipt;
+          },
+        });
+        return;
+      }catch{openFull('all');return;}
+    }
+  }
+  await initializeApp();
+  if(isDesktopClient()&&params.get('memoView')==='full'){
+    const id=params.get('memoSelection');
+    if(id&&findTreeNode(state.data.tree,id)){state.selectedTreeId=id;expandAncestors(id);renderTree();revealVirtualTreeRow(id);}
+    if(params.get('memoAction')==='settings')await toggleSettings();
+    if(params.get('memoAction')==='search')openSearchPopover();
+    const url=new URL(location.href);url.searchParams.delete('memoAction');url.searchParams.delete('memoSelection');
+    window.history.replaceState(null,'',url.href);
+  }
+}
+
+startMemoApp().catch(() => {
   protectionBootstrapPending = true;
   for (const editor of [elements.treeContent,elements.treeTitleInput,elements.dailyContent,elements.worklogContent]) if (editor) editor.readOnly = true;
   showNotice("저장 자료를 확인하지 못해 편집을 중지했습니다. 원본을 보존했으며 다시 열어 확인하세요.","error");
@@ -20980,10 +21126,10 @@ async function syncWebNotesToServer(message = t("settings.server.syncing"), opti
     return;
   }
   serverSyncRunning = true;
-  let syncContext = null, syncEpoch = noteHistoryCaptureEpoch;
+  let syncContext = null, syncEpoch = noteHistoryCaptureEpoch, heldHistory=[];
   const isCurrent = () => !syncContext || (syncEpoch === noteHistoryCaptureEpoch
     && NowNoteHistory.key(syncContext) === NowNoteHistory.key(noteHistoryContext())
-    && syncContext.auth === noteHistoryContext().auth && noteHistoryContext().enabled);
+    && syncContext.auth === noteHistoryContext().auth && syncContext.device===noteHistoryContext().device && noteHistoryContext().enabled);
   try {
     if (noteHistory && (noteHistory.status().unsupported || noteHistory.status().failed || noteHistory.suspended())) {
       throw new Error(noteHistory.failure() || "이력 원장을 확인할 수 없어 전송을 중지했습니다. 편집본과 원본을 내보내세요.");
@@ -21010,7 +21156,12 @@ async function syncWebNotesToServer(message = t("settings.server.syncing"), opti
     }
     const pending = noteHistory?.legacyPending();
     if (!pending) {
-      await noteHistory?.sync();
+      const automaticPlan=options.automatic===true&&isDesktopClient()?window.nownoteDesktop.storage.history.automaticPlan:null;
+      if(automaticPlan){
+        const account=NowNoteHistory.key(syncContext),device=syncContext.device;
+        heldHistory=await NowAutomaticHistorySync.run({history:noteHistory,
+          readPlan:stamp=>automaticPlan({account,device,stamp}),active:()=>isCurrent()&&noteHistoryContext().device===device});
+      }else await noteHistory?.sync();
       if (!isCurrent()) return;
       await noteHistoryController?.resume();
       if (!isCurrent()) return;
@@ -21025,16 +21176,32 @@ async function syncWebNotesToServer(message = t("settings.server.syncing"), opti
     const legacy = noteHistory && !readOnlyLegacyPull ? await noteHistory.beginLegacy(body) : null;
     if (!isCurrent()) return;
     renderServerStatus("testing", message);
-    const response = await fetch(`${server.url}/api/v1/sync`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...serverAuthHeaders(server),
-      },
-      body: JSON.stringify(legacy?.body || body),
-    });
-    if (!response.ok) throw new Error(await serverResponseError(response));
-    const payload = await response.json();
+    const receiveDelta=options.automatic===true&&readOnlyLegacyPull&&body.updated_after&&isDesktopClient()&&desktopStorageInfo?.historyProtocol===2
+      ?window.nownoteDesktop.storage.history.receiveDelta:null;
+    const canProjectReceive=()=>isCurrent()&&!vaultHistoryApplying&&!protectionApplying
+      &&![elements.treeContent,elements.treeTitleInput,elements.dailyContent,elements.worklogContent].some(editor=>editor&&isEditorComposing(editor));
+    let payload,selectiveReceived=null;
+    if(receiveDelta){
+      const receive=await receiveDelta({account:NowNoteHistory.key(syncContext),device:syncContext.device,since:body.updated_after});
+      if(!isCurrent())return;
+      if(receive.status==='stale')throw Error('자동 수신 중 계정·기기 또는 기준점이 변경되었습니다.');
+      if(receive.status==='received'){
+        const applied=await noteHistory.receiveSelected(receive.heads,canProjectReceive);
+        if(!isCurrent())return;
+        selectiveReceived={applied:applied.applied,held:[...receive.held,...applied.held]};
+        if(applied.applied.length)await noteHistoryController?.resume({renderView:false});
+        payload={pulled_notes:receive.legacyNotes,pushed_notes:[]};
+      }
+    }
+    if(!payload){
+      const response = await fetch(`${server.url}/api/v1/sync`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json",...serverAuthHeaders(server)},
+        body: JSON.stringify(legacy?.body || body),
+      });
+      if (!response.ok) throw new Error(await serverResponseError(response));
+      payload=await response.json();
+    }
     if (!isCurrent()) return;
     const serverAcceptedNotes = [
       ...(payload.pushed_notes || []),
@@ -21049,8 +21216,15 @@ async function syncWebNotesToServer(message = t("settings.server.syncing"), opti
     const pulledCount = (payload.pulled_notes || []).length;
     markServerSyncedNotes((payload.pushed_notes || []).filter(note => !noteHistory?.manages(note.local_id)));
     server.lastCheckedAt = new Date().toISOString();
-    server.lastSyncedAt = payload.server_time || server.lastCheckedAt;
-    if (notes.length === 0 && pushedCount === 0 && pulledCount === 0 && mergeResult.applied === 0) {
+    // The v1 response samples server_time after listing changes; re-read the same boundary.
+    if(!receiveDelta)server.lastSyncedAt = payload.server_time || server.lastCheckedAt;
+    if(heldHistory.length){
+      setServerRawMessage(server,'bad',`확정 여부를 확인하지 못한 이력 ${heldHistory.length}건은 자동 재전송하지 않았습니다.`);
+    }else if(selectiveReceived?.held.length){
+      setServerRawMessage(server,'bad',`수신한 메모 ${selectiveReceived.held.length}건은 기존 편집본을 유지했습니다.`);
+    }else if(selectiveReceived?.applied.length){
+      setServerRawMessage(server,'ok',t('note.syncMessage',{sent:0,received:selectiveReceived.applied.length+mergeResult.applied}));
+    }else if (notes.length === 0 && pushedCount === 0 && pulledCount === 0 && mergeResult.applied === 0) {
       setServerMessage(server, "ok", "settings.server.syncEmpty");
     } else {
       const syncSummary = t("note.syncMessage", { sent: pushedCount, received: mergeResult.applied });
@@ -21058,7 +21232,7 @@ async function syncWebNotesToServer(message = t("settings.server.syncing"), opti
     }
     if (readOnlyLegacyPull && noteHistory.deferred() && mergeResult.applied === 0) noteHistoryCaptureDrafts();
     else persist();
-    render();
+    if(!selectiveReceived||canProjectReceive())render();
     renderServerMeta();
   } catch (error) {
     if (!isCurrent()) return;
@@ -23040,7 +23214,7 @@ function handleMenuCommand(command) {
 }
 
 // #endregion
-function applySettings() {
+function applySettings({renderTreeView=true}={}) {
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
   const resolvedTheme = state.settings.theme === "system"
     ? (systemDark ? "dark" : "light")
@@ -23065,10 +23239,10 @@ function applySettings() {
   document.documentElement.style.setProperty("--tree-list-width", `${state.settings.treeListWidth}px`);
   applyMarkdownColors(resolvedTheme);
   syncTreeHighlightOverlayMetrics();
-  applyLanguage();
+  applyLanguage({renderTreeView});
 }
 
-function applyLanguage() {
+function applyLanguage({renderTreeView=true}={}) {
   state.settings.language = normalizeLanguage(state.settings.language);
   const languageMeta = currentLanguageMeta();
   document.documentElement.lang = state.settings.language;
@@ -23495,7 +23669,7 @@ function applyLanguage() {
   renderShortcutEditor();
   renderFeatureSettings();
   renderMarkdownColorEditor();
-  renderTree();
+  if(renderTreeView)renderTree();
   renderDaily();
   renderResults();
   renderSidebarKnowledge();
@@ -26894,6 +27068,7 @@ function selectTreeNode(id) {
   expandAncestors(id);
   closeSelectionOverlays();
   setView("tree");
+  revealVirtualTreeRow(id);
 }
 
 function closeSelectionOverlays() {
@@ -27877,11 +28052,148 @@ function addChildToSelectedTreeNode() {
   renderTree();
 }
 
+let virtualTreeWindow=null,virtualTreeEventsBound=false;
+
+function buildTreeWindowRows(roots,expandedIds){
+  const rows=[],byId=new Map();
+  let total=0;
+  const visit=(nodes,depth)=>{
+    for(const node of nodes){
+      const hasChildren=node.children.length>0,expanded=hasChildren&&expandedIds.has(node.id);
+      const height=hasChildren&&!expanded?40:32;
+      const row={node,id:node.id,depth,height,top:total,index:rows.length};
+      rows.push(row);byId.set(row.id,row);total+=height;
+      if(expanded)visit(node.children,depth+1);
+    }
+  };
+  visit(roots,0);
+  return {rows,byId,total};
+}
+
+function virtualTreeRowAt(rows,offset){
+  let first=0,end=rows.length;
+  while(first<end){
+    const mid=(first+end)>>>1,row=rows[mid];
+    if(row.top+row.height<=offset)first=mid+1;else end=mid;
+  }
+  return first;
+}
+
+function virtualTreeInset(){
+  const {treePanel:panel,treeList:list}=elements;
+  return list.getBoundingClientRect().top-panel.getBoundingClientRect().top-panel.clientTop+panel.scrollTop;
+}
+
+function renderVirtualTreeWindow(){
+  const model=virtualTreeWindow,{treePanel:panel,treeList:list}=elements;
+  if(!model||!panel.clientHeight)return;
+  const offset=Math.max(0,panel.scrollTop-virtualTreeInset()),overscan=8;
+  const start=Math.max(0,virtualTreeRowAt(model.rows,offset)-overscan);
+  const end=Math.min(model.rows.length,virtualTreeRowAt(model.rows,offset+panel.clientHeight)+overscan+1);
+  if(start===model.start&&end===model.end)return;
+  model.start=start;model.end=end;
+  const wanted=new Set(model.rows.slice(start,end).map(row=>row.id));
+  for(const [id,element] of model.mounted){
+    if(wanted.has(id))continue;
+    if(element.contains(document.activeElement))panel.focus({preventScroll:true});
+    element.remove();model.mounted.delete(id);
+  }
+  let cursor=list.firstElementChild;
+  for(let i=start;i<end;i++){
+    const row=model.rows[i];
+    let element=model.mounted.get(row.id);
+    if(!element){
+      element=model.renderRow?model.renderRow(row.node):treeNodeElement(row.node,{virtual:true,source:model.sourceById?.get(row.id)||row.node});
+      element.style.insetBlockStart=`${row.top}px`;
+      element.style.blockSize=`${row.height}px`;
+      element.style.setProperty('--tree-row-indent',`${row.depth*21}px`);
+      element.classList.toggle('virtual-child',row.depth>0);
+      element.setAttribute('role','listitem');
+      element.setAttribute('aria-posinset',String(i+1));
+      element.setAttribute('aria-setsize',String(model.rows.length));
+      model.mounted.set(row.id,element);
+    }
+    if(element!==cursor)list.insertBefore(element,cursor);
+    cursor=element.nextElementSibling;
+  }
+}
+
+function revealVirtualTreeRow(id,{focus=false}={}){
+  const model=virtualTreeWindow,row=model?.byId.get(id),panel=elements.treePanel;
+  if(!row||!panel.clientHeight)return;
+  const top=row.top+virtualTreeInset(),bottom=top+row.height;
+  if(top<panel.scrollTop)panel.scrollTop=top;
+  else if(bottom>panel.scrollTop+panel.clientHeight)panel.scrollTop=bottom-panel.clientHeight;
+  renderVirtualTreeWindow();
+  if(focus)model.mounted.get(id)?.querySelector('.tree-label-btn')?.focus({preventScroll:true});
+}
+
+function installVirtualTreeWindow(model,scrollTop,scrollLeft){
+  const {treePanel:panel,treeList:list}=elements;
+  const active=document.activeElement;
+  const focusedRow=list.contains(active)?active.closest('.tree-node'):null;
+  const control=focusedRow?[...focusedRow.querySelectorAll('.tree-row > button')].indexOf(active):-1;
+  const previous=virtualTreeWindow;
+  let anchor=null,within=0;
+  if(previous?.view===state.sharedView&&scrollTop>0&&panel.clientHeight){
+    const offset=Math.max(0,scrollTop-virtualTreeInset()),old=previous.rows[virtualTreeRowAt(previous.rows,offset)];
+    if(old){
+      for(let i=old.index;i>=0&&!anchor;i--)anchor=model.byId.get(previous.rows[i].id);
+      if(anchor?.id===old.id)within=Math.max(0,offset-old.top);
+    }
+  }
+  virtualTreeWindow={...model,view:state.sharedView,mounted:new Map()};
+  if(!virtualTreeEventsBound){
+    virtualTreeEventsBound=true;panel.tabIndex=-1;
+    let scheduled=false;
+    const schedule=()=>{
+      if(scheduled||!virtualTreeWindow)return;
+      scheduled=true;
+      requestAnimationFrame(()=>{scheduled=false;renderVirtualTreeWindow();});
+    };
+    panel.addEventListener('scroll',schedule,{passive:true});
+    new ResizeObserver(schedule).observe(panel);
+    list.addEventListener('keydown',event=>{
+      const current=virtualTreeWindow;
+      if(!current||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||!event.target.matches('.tree-label-btn'))return;
+      const delta={ArrowUp:-1,ArrowDown:1,Home:0,End:0}[event.key];
+      if(!Number.isInteger(delta))return;
+      const row=current.byId.get(event.target.closest('.tree-node')?.dataset.nodeId);
+      if(!row)return;
+      event.preventDefault();
+      const last=current.rows.length-1;
+      const index=event.key==='Home'?0:event.key==='End'?last:Math.max(0,Math.min(last,row.index+delta));
+      revealVirtualTreeRow(current.rows[index].id,{focus:true});
+    });
+  }
+  list.classList.add('tree-window');list.setAttribute('role','list');
+  list.style.blockSize=`${model.total}px`;
+  list.replaceChildren();
+  restoreTreeListScroll(anchor?anchor.top+virtualTreeInset()+Math.min(within,anchor.height-1):scrollTop,scrollLeft);
+  renderVirtualTreeWindow();
+  if(focusedRow&&control>=0){
+    const replacement=virtualTreeWindow.mounted.get(focusedRow.dataset.nodeId)?.querySelectorAll('.tree-row > button')[control];
+    (replacement&&!replacement.disabled?replacement:panel).focus({preventScroll:true});
+  }
+}
+
 function renderTreeListOnly() {
   const scrollTop = elements.treePanel?.scrollTop || 0;
   const scrollLeft = elements.treePanel?.scrollLeft || 0;
   state.sharedView = normalizeSharedView(state.sharedView);
   const roots = sharedViewTreeRoots();
+  if(isDesktopClient()&&roots.length&&state.sharedView!=='member'){
+    const model=buildTreeWindowRows(roots,state.expandedTreeIds);
+    if(roots!==state.data.tree)model.sourceById=new Map(flattenTree(state.data.tree).map(node=>[node.id,node]));
+    installVirtualTreeWindow(model,scrollTop,scrollLeft);
+    return;
+  }
+  if(virtualTreeWindow){
+    virtualTreeWindow=null;
+    elements.treeList.classList.remove('tree-window');
+    elements.treeList.removeAttribute('role');
+    elements.treeList.style.removeProperty('block-size');
+  }
   if (roots.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
@@ -28004,8 +28316,8 @@ function treeShareIcon(node) {
 }
 
 // #endregion
-function treeNodeElement(node) {
-  const sourceNode = findTreeNode(state.data.tree, node.id) || node;
+function treeNodeElement(node,{virtual=false,source=null}={}) {
+  const sourceNode = source || findTreeNode(state.data.tree, node.id) || node;
   const wrapper = document.createElement("div");
   wrapper.className = "tree-node";
   wrapper.dataset.nodeId = node.id;
@@ -28031,12 +28343,18 @@ function treeNodeElement(node) {
   const labelButton = document.createElement("button");
   labelButton.type = "button";
   labelButton.className = "tree-label-btn";
+  if(virtual&&node.id===state.selectedTreeId)labelButton.setAttribute('aria-current','true');
   labelButton.addEventListener("click", () => {
     state.selectedTreeId = node.id;
     expandAncestors(node.id);
     // Keep the clicked row and native focus while changing the document.
     elements.treeList.querySelectorAll(".tree-row").forEach((item) => {
-      item.classList.toggle("active", item.parentElement.dataset.nodeId === node.id);
+      const selected=item.parentElement.dataset.nodeId===node.id;
+      item.classList.toggle('active',selected);
+      if(virtual){
+        const label=item.querySelector('.tree-label-btn');
+        if(selected)label.setAttribute('aria-current','true');else label.removeAttribute('aria-current');
+      }
     });
     renderTreeEditor();
     renderOpenTreeTabs();
@@ -28071,12 +28389,13 @@ function treeNodeElement(node) {
     state.expandedTreeIds.add(sourceNode.id);
     persist();
     renderTree();
+    if(virtual)revealVirtualTreeRow(child.id,{focus:true});
   });
 
   row.append(toggleButton, labelButton, addButton);
   wrapper.append(row);
 
-  if (hasChildren && expanded) {
+  if (hasChildren && expanded && !virtual) {
     const children = document.createElement("div");
     children.className = "tree-children";
     children.append(...node.children.map((child) => treeNodeElement(child)));
@@ -29268,20 +29587,26 @@ function scheduleEncryptedNoteSave(node) {
   if (!unlocked) return;
   window.clearTimeout(encryptedSaveTimers.get(node.id));
   const timer = window.setTimeout(async () => {
-    encryptedSaveTimers.delete(node.id);
-    const latest = findTreeNode(state.data.tree, node.id);
-    const latestUnlocked = unlockedEncryptedNotes.get(node.id);
-    if (!latest || !latestUnlocked) return;
-    const plain = latestUnlocked.plain, key = latestUnlocked.key;
-    const scope = NowNoteHistory.key(noteHistoryContext());
-    const ciphertext = await encryptPlainText(plain, key);
-    if (scope !== NowNoteHistory.key(noteHistoryContext()) || unlockedEncryptedNotes.get(node.id) !== latestUnlocked || latestUnlocked.plain !== plain) return;
-    latest.content = ciphertext;
-    latest.tags = [];
-    markTreeNodeChanged(latest);
-    persist();
-    renderNoteStats(latest);
-    showSaved(elements.treeSavedLabel);
+    try {
+      const latest = findTreeNode(state.data.tree, node.id);
+      const latestUnlocked = unlockedEncryptedNotes.get(node.id);
+      if (!latest || !latestUnlocked) return;
+      const plain = latestUnlocked.plain, key = latestUnlocked.key;
+      const scope = NowNoteHistory.key(noteHistoryContext());
+      const ciphertext = await encryptPlainText(plain, key);
+      if (scope !== NowNoteHistory.key(noteHistoryContext()) || unlockedEncryptedNotes.get(node.id) !== latestUnlocked || latestUnlocked.plain !== plain) return;
+      latest.content = ciphertext;
+      latest.tags = [];
+      markTreeNodeChanged(latest);
+      persist();
+      encryptedSaveFailures.delete(node.id);
+      renderNoteStats(latest);
+      showSaved(elements.treeSavedLabel);
+    }catch(error){
+      if(encryptedSaveTimers.get(node.id)===timer){encryptedSaveFailures.add(node.id);showNotice(error.message,'error');}
+    }finally{
+      if(encryptedSaveTimers.get(node.id)===timer)encryptedSaveTimers.delete(node.id);
+    }
   }, 700);
   encryptedSaveTimers.set(node.id, timer);
 }
@@ -30087,14 +30412,14 @@ function flattenTree(nodes) {
     .flatMap((node) => [node, ...flattenTree(node.children)]);
 }
 
-async function load() {
+async function load(preloaded) {
   // Keep normalization and writes blocked until the journal bootstrap is verified.
   protectionBootstrapPending=true;
   if (isHostedWebClient()) {
     state.data = defaultData();
     return;
   }
-  const raw = await readStorage(STORAGE_KEY);
+  const raw = preloaded===undefined?await readStorage(STORAGE_KEY):preloaded;
   if (!raw) return;
   try {
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -30729,7 +31054,7 @@ function scheduleServerSync(options = {}) {
   if (!options.force && countPendingSyncNotes() === 0) return;
   window.clearTimeout(serverSyncTimer);
   serverSyncTimer = window.setTimeout(() => {
-    syncWebNotesToServer(t("settings.server.syncing"), { skipFormSave: true });
+    syncWebNotesToServer(t("settings.server.syncing"), { skipFormSave: true, automatic:true });
   }, options.delay ?? 1200);
 }
 
@@ -30779,6 +31104,8 @@ function writeStorage(key, value) {
     // #region nownote-only:desktop 기존 동기 저장 정책 유지
     try {
       const result = window.nownoteDesktop.storage.writeSync(key, value);
+      if(result?.ok!==true)throw Error(result?.error||t('note.desktopStorageFail'));
+      desktopFailedWrites.delete(key);
       desktopStorageInfo = {
         ...(desktopStorageInfo || {}),
         ...result,
@@ -30786,6 +31113,7 @@ function writeStorage(key, value) {
       };
       renderDesktopStorageStatus();
     } catch {
+      desktopFailedWrites.add(key);
       desktopStorageInfo = {
         ...(desktopStorageInfo || {}),
         error: true,
@@ -30795,6 +31123,7 @@ function writeStorage(key, value) {
         storageWarningShown = true;
         showNotice(t("note.desktopStorageFail"), "error");
       }
+      return false;
     }
     // #endregion
     return true;

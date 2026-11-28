@@ -62,7 +62,7 @@ async function run() {
   }
   for (const relative of wikiFiles) await fs.writeFile(path.join(root,relative), bundles.wiki);
   for (const relative of coreFiles) await fs.writeFile(path.join(root,relative), bundles.core);
-  await fs.copyFile(path.join(vendor,'document-parts.js'),path.join(root,'desktop/app/document-parts.js'));
+  // Keep desktop/app/document-parts.js: its native SQLite projection differs from the browser bundle.
   await fs.copyFile(path.join(vendor,'journal-writes.js'),path.join(root,'desktop/app/journal-writes.js'));
   await fs.copyFile(path.join(vendor,'journal-window.js'),path.join(root,'desktop/app/journal-window.js'));
   for(const [relative,source]of Object.entries(bundles.assets))await fs.writeFile(path.join(root,relative),source);

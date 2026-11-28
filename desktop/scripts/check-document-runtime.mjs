@@ -6,18 +6,24 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
+import {createRequire} from 'node:module';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const retainedQA=process.env.NOWNOTE_QA_RETAINED_ORIGINAL==='1';
 const qaRoot=retainedQA?'D:/tmp/nownote-241-migration':'D:/tmp/nownote-241-runtime';await fs.mkdir(qaRoot,{recursive:true});
 const profile=await fs.mkdtemp(path.join(qaRoot,'run-')),children=new Set(),sockets=new Set();
 const executable=process.env.NOWNOTE_DESKTOP_EXE_PATH||process.env.NOWNOTE_ELECTRON_PATH||path.join(root,'node_modules/electron/dist/electron.exe');
 const packaged=Boolean(process.env.NOWNOTE_DESKTOP_EXE_PATH);
-if(retainedQA)await fs.writeFile(path.join(profile,'nownote-desktop-store.json'),JSON.stringify({version:1,updatedAt:null,values:{'nownote.web.v1':{tree:[],qaRetained:'original'}}}));
+if(retainedQA){
+  const filename=path.join(profile,'nownote-desktop-store.json');
+  await fs.writeFile(filename,JSON.stringify({version:1,updatedAt:null,values:{'nownote.web.v1':{tree:[],qaRetained:'original'}}}));
+  const documentFile=createRequire(import.meta.url)('../document-file.cjs');
+  try{documentFile.initialize(filename,{syntheticLegacy:true});}finally{documentFile.closeAll();}
+}
 async function port(){const server=net.createServer();server.listen(0,'127.0.0.1');await once(server,'listening');const p=server.address().port;await new Promise(resolve=>server.close(resolve));return p;}
 function start(debugPort,wiki=false){
   const exe=wiki&&packaged?path.join(path.dirname(executable),'NowNoteWiki.exe'):executable;
   const args=[...(packaged?[]:[path.join(root,'main.cjs')]),`--remote-debugging-port=${debugPort}`,'--disable-gpu',...(wiki&&!packaged?['--wiki']:[])];
-  const env={...process.env,NOWNOTE_DESKTOP_USER_DATA_DIR:profile,...(retainedQA?{NOWNOTE_SYNTHETIC_MIGRATION:'1'}:{})};delete env.ELECTRON_RUN_AS_NODE;
+  const env={...process.env,NOWNOTE_DESKTOP_USER_DATA_DIR:profile};delete env.ELECTRON_RUN_AS_NODE;
   const child=spawn(exe,args,{env,windowsHide:process.env.NOWNOTE_QA_HEAVY_WORK!=='1',stdio:['ignore','pipe','pipe']});children.add(child);
   child.on('exit',()=>children.delete(child));child.on('error',error=>{console.error(error.message);});
   return child;

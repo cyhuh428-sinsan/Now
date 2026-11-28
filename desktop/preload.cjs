@@ -3,6 +3,24 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("nownoteDesktop", {
   platform: process.platform,
   desktopShell: "electron",
+  selectedNotes:Object.fromEntries(['catalog','read','prepare','commit','query'].map(method=>[method,
+    request=>ipcRenderer.invoke('nownote:selected-'+method,request)])),
+  selectedAuto:Object.fromEntries(['plan','open','commit','request','finish','pull'].map(method=>[method,
+    request=>ipcRenderer.invoke('nownote:selected-auto-'+method,request)])),
+  onSelectedOpenFull:listener=>{
+    if(typeof listener!=='function')throw Error('화면 이동 처리 함수를 확인하세요.');
+    ipcRenderer.on('nownote:selected-open-full',(_event,action)=>listener(action==='help'?'help':'all'));
+  },
+  onPrepareClose:(prepare,cancel)=>{
+    if(typeof prepare!=='function'||typeof cancel!=='function')throw Error('종료 저장 처리 함수를 확인하세요.');
+    ipcRenderer.on('nownote:prepare-close',async(_event,id)=>{
+      let saved=false;
+      try{saved=await prepare()===true;}catch{}
+      ipcRenderer.send('nownote:close-ready',id,saved);
+    });
+    ipcRenderer.on('nownote:cancel-close',()=>cancel());
+    ipcRenderer.send('nownote:close-listener-ready');
+  },
   openWorkspace: (workspace,navigation=null)=>ipcRenderer.invoke('nownote:open-workspace',workspace,navigation),
   takeWorkspaceNavigation:()=>ipcRenderer.invoke('nownote:take-workspace-navigation'),
   onWorkspaceNavigation:listener=>{
@@ -12,6 +30,7 @@ contextBridge.exposeInMainWorld("nownoteDesktop", {
   },
   openDocumentFile: (filePath) => ipcRenderer.invoke("nownote:open-document-file", filePath),
   storage: {
+    treeStartup:request=>ipcRenderer.invoke('nownote:desktop-tree-startup',request),
     onChange:listener=>{
       if(typeof listener!=='function')throw Error('저장 변경 수신 함수를 확인하세요.');
       const receive=(_event,value)=>{
@@ -21,6 +40,8 @@ contextBridge.exposeInMainWorld("nownoteDesktop", {
       ipcRenderer.on('nownote:storage-changed',receive);return ()=>ipcRenderer.removeListener('nownote:storage-changed',receive);
     },
     history:{
+      automaticPlan:request=>ipcRenderer.invoke('nownote:history-automatic-plan',request),
+      receiveDelta:request=>ipcRenderer.invoke('nownote:history-receive-delta',request),
       select:request=>ipcRenderer.invoke('nownote:history-select',request),
       selectWindow:request=>ipcRenderer.invoke('nownote:history-select-window',request),
       noteWindow:request=>ipcRenderer.invoke('nownote:history-note-window',request),
@@ -33,7 +54,7 @@ contextBridge.exposeInMainWorld("nownoteDesktop", {
     },
     original:{
       read:key=>ipcRenderer.invoke('nownote:desktop-original-read',key),
-      cas:(key,value,expected)=>ipcRenderer.invoke('nownote:desktop-original-write',key,value,expected),
+      cas:(key,value,expected,operationId)=>ipcRenderer.invoke('nownote:desktop-original-write',key,value,expected,operationId),
     },
     info: () => ipcRenderer.invoke("nownote:desktop-store-info"),
     saveSettings:request=>ipcRenderer.invoke('nownote:settings-save',request),

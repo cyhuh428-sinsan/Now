@@ -114,6 +114,16 @@
       ensure,reset,matches:()=>bound===contextKey(),deferred:()=>Boolean(preview),selectable:id=>visible()&&canSelect(id),creatable:canCreate,
       revision:()=>visible()&&preview&&!failed?preview.stamp:null,
       syncSupported:()=>visible()&&preview?.syncSupported===true&&!full&&!loading&&!failed,
+      async receiveSelected(heads,active){
+        const applied=[],held=[];
+        for(const {id,head} of heads){
+          if(!active()||!api.syncSupported()||!canSelect(id)){held.push(id);continue;}
+          const result=await selected(id,store=>store.receiveCurrent(id,head,{active}),true);
+          if(result.status==='applied')applied.push(id);
+          else if(result.status!=='unchanged')held.push(id);
+        }
+        return {applied,held};
+      },
       wikiIndex:()=>visible()&&preview&&!failed&&(preview.wikiIndexSupported!==false||browseIndex?.stamp===preview.stamp)
         ?{projection:'wiki_index_v1',stamp:preview.stamp,ids:copy(preview.wikiIds||[]),...(browseIndex?.stamp===preview.stamp?{lifecycle:copy(browseIndex.lifecycle),blocked:copy(browseIndex.blocked)}:{})}:null,
       prepareWikiIndex(read){
@@ -195,12 +205,14 @@
         const targets=ids?[...ids]:Object.keys(preview.notes);
         if(targets.every(canSelect)){
           const generation=epoch,key=bound;
+          const held=[];
           for(const id of targets){
             if(generation!==epoch||key!==contextKey()||!visible())throw stale();
             if(preview.notes[id]?.skipAutomaticSync===true)continue;
-            await selected(id,store=>store.sync({onlyIds:[id]}),true);
+            const outcome=await selected(id,store=>store.sync({onlyIds:[id],automatic:args[0]?.automatic===true}),true);
+            if(outcome?.held?.length)held.push(...outcome.held);
           }
-          return;
+          return {held};
         }
       }
       const id=name==='edit'?args[0]?.local_id:args[0];
