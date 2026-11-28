@@ -381,6 +381,7 @@
       entries: () => context().enabled && readable() ? copy(Object.fromEntries(Object.entries(bucket(context())?.notes || {}).filter(([,v]) => !protectedItem(v)))) : {},
       export: () => copy(data),
       idle: () => Promise.all([writes, running]),
+      localIdle: () => writes,
       failure: () => failed?.message || '',
       status() {
         const notes = context().enabled && readable() ? Object.values(bucket(context())?.notes || {}).filter(v => !protectedItem(v)) : [];

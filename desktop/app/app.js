@@ -1127,6 +1127,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
           failed:Boolean(failed),unsupported:!suspended&&bound!==contextKey()};
       },
       idle:()=>full?full.idle():loading?loading.then(store=>store.idle()):selectedTail.then(()=>{}),
+      localIdle:()=>full?full.localIdle():loading?loading.then(store=>store.localIdle()):selectedTail.then(()=>{}),
       suspend(){epoch++;suspended=true;full?.suspend();full=null;preview=null;selectedView=null;browseIndex=null;loading=null;failed=null;selectedTail=Promise.resolve();},
       suspended:()=>suspended,
       invalidate(){epoch++;full?.invalidate();loading=null;},
@@ -2840,6 +2841,7 @@ globalThis.mountNowLibrary = function mountNowLibrary(api) {
       entries: () => context().enabled && readable() ? copy(Object.fromEntries(Object.entries(bucket(context())?.notes || {}).filter(([,v]) => !protectedItem(v)))) : {},
       export: () => copy(data),
       idle: () => Promise.all([writes, running]),
+      localIdle: () => writes,
       failure: () => failed?.message || '',
       status() {
         const notes = context().enabled && readable() ? Object.values(bucket(context())?.notes || {}).filter(v => !protectedItem(v)) : [];
@@ -16856,15 +16858,42 @@ async function historyPersistence() {
   return NowHistoryPersistence.create({native:isDesktopClient()?window.nownoteDesktop.storage:null,
     browser:browserHistoryStorage,readLegacy:()=>readStorage(NOTE_HISTORY_KEY),key:NOTE_HISTORY_KEY});
 }
+let desktopClosePreparing=false,desktopCloseDraftScope=null,desktopCloseDraftOverflow=false;
+const desktopCloseDrafts=new Map();
+function desktopCloseScope(){return window.NowCloseRecovery?.scope(state.settings.server);}
+function trackDesktopCloseDraft(id,title,content){
+  if(!isDesktopClient()||!window.NowCloseRecovery)return;
+  const scope=desktopCloseScope();
+  if(desktopCloseDraftScope!==null&&desktopCloseDraftScope!==scope||desktopCloseDrafts.size>=100&&!desktopCloseDrafts.has(id)){
+    desktopCloseDraftOverflow=true;return;
+  }
+  desktopCloseDraftScope=scope;desktopCloseDrafts.set(id,{id,title,content});
+}
+function canReviewDesktopCloseDraft(id){
+  if(noteProtectionBlocked(id))return false;
+  const node=findTreeNode(state.data.tree,id);
+  if(node)return !(isReadOnlyTreeNode(node)||node.remoteOwnerId||isEncryptedContent(node.content));
+  return !state.data.deletedTree.some(item=>item.id===id);
+}
+function desktopCloseRecoveryDraft(){
+  if(desktopCloseDraftOverflow||desktopCloseDraftScope!==desktopCloseScope()||!desktopCloseDrafts.size
+    ||protectionApplying||protectionBootstrapPending||vaultHistoryApplying||settingsSaveFailed
+    ||[...desktopFailedWrites].some(key=>key!==STORAGE_KEY)||encryptedSaveTimers.size||encryptedSaveFailures.size
+    ||[elements.treeTitleInput,elements.treeContent,elements.dailyContent,elements.worklogContent].some(editor=>editor&&isEditorComposing(editor)))return null;
+  const notes=[...desktopCloseDrafts.values()];
+  if(notes.some(note=>!canReviewDesktopCloseDraft(note.id)))return null;
+  desktopClosePreparing=true;document.body.inert=true;
+  return {scope:desktopCloseDraftScope,notes};
+}
 async function prepareDesktopMemoClose(){
   if([elements.treeTitleInput,elements.treeContent,elements.dailyContent,elements.worklogContent]
     .some(editor=>editor&&isEditorComposing(editor)))return false;
-  document.body.inert=true;
+  desktopClosePreparing=true;document.body.inert=true;
   try{
     for(;;){
       const capture=noteHistoryCaptureChain,settings=settingsSaveTail;
       await capture;
-      await noteHistory?.idle?.();
+      await noteHistory?.localIdle?.();
       const pending=[...storagePendingWrites];
       await Promise.all(pending);
       if(capture===noteHistoryCaptureChain&&settings===settingsSaveTail&&!storagePendingWrites.size)break;
@@ -17333,7 +17362,9 @@ async function initializeApp() {
   initializeBlockReferences();
   applyLanguageQueryOverride();
   initializeLiveMemoEditor();
-  if(isDesktopClient())window.nownoteDesktop.onPrepareClose?.(prepareDesktopMemoClose,()=>{document.body.inert=false;});
+  if(isDesktopClient())window.nownoteDesktop.onPrepareClose?.(prepareDesktopMemoClose,()=>{
+    desktopClosePreparing=false;document.body.inert=false;scheduleServerSync();
+  },desktopCloseRecoveryDraft);
   bindEvents();
   initializeTreeHighlightOverlay();
   initializeBlockSelectionSetting();
@@ -17355,6 +17386,7 @@ async function initializeApp() {
   scheduleServerSync({ force: true, delay: 1600 });
   await openInitialWorkspace();
   noteHistoryStartupReady=true;persistSettings();
+  if(isDesktopClient())void window.NowCloseRecovery?.mount(desktopCloseScope,canReviewDesktopCloseDraft).catch(()=>{});
 }
 
 async function openInitialWorkspace(){
@@ -17443,7 +17475,8 @@ async function startMemoApp(){
           const delta=await call('pull',{stamp});
           return {stamp:delta.stamp,held:[...new Set([...held,...delta.held])]};
         }
-        window.NowSelectedNoteView.mount({native,catalogue,openFull,revealRow:revealVirtualTreeRow,
+        const recoveryScope=desktopCloseScope();
+        window.NowSelectedNoteView.mount({native,catalogue,openFull,revealRow:revealVirtualTreeRow,recoveryScope,
           sync:catalogue.autoSync&&auto?syncSelected:null,
           drawRows(roots,expanded,renderRow){
             installVirtualTreeWindow({...buildTreeWindowRows(roots,expanded),renderRow},elements.treePanel.scrollTop,elements.treePanel.scrollLeft);
@@ -17461,6 +17494,7 @@ async function startMemoApp(){
             return receipt;
           },
         });
+        void window.NowCloseRecovery?.mount(desktopCloseScope,id=>catalogue.items.some(item=>item.id===id)).catch(()=>{});
         return;
       }catch{openFull('all');return;}
     }
@@ -25276,6 +25310,7 @@ function flushTreeTitleInput() {
     return;
   }
   selected.title = elements.treeTitleInput.value;
+  if(!isEncryptedContent(selected.content))trackDesktopCloseDraft(selected.id,selected.title,selected.content);
   markTreeNodeChanged(selected);
   persist({journalId:selected.id});
   renderTreeListOnly();
@@ -25320,6 +25355,7 @@ function syncTreeContentFromEditor() {
     return;
   }
   selected.content = elements.treeContent.value;
+  trackDesktopCloseDraft(selected.id,selected.title,selected.content);
   selected.tags = extractTags(selected.content);
   markTreeNodeChanged(selected);
   persist({journalId:selected.id});
@@ -27704,6 +27740,7 @@ function saveDailyFromEditor() {
   if (noteProtectionBlocked("daily:" + state.selectedDate)) return;
   if (elements.dailyContent.readOnly) return;
   const content = elements.dailyContent.value;
+  trackDesktopCloseDraft('daily:'+state.selectedDate,state.selectedDate,content);
   if (!content.trim()) {
     delete state.data.daily[state.selectedDate];
   } else {
@@ -27765,6 +27802,7 @@ function worklogCalendarButtons() {
 function saveWorklogFromEditor() {
   if (noteProtectionBlocked("worklog:" + state.selectedWorklogDate)) return;
   const content = elements.worklogContent.value;
+  trackDesktopCloseDraft('worklog:'+state.selectedWorklogDate,state.selectedWorklogDate,content);
   if (!content.trim()) {
     delete state.data.worklogs[state.selectedWorklogDate];
   } else {
@@ -30779,7 +30817,8 @@ function persistSettings() {
     try{
       if(!active())throw Error('설정 저장 중 계정 또는 보호 상태가 변경되었습니다.');
       if(JSON.stringify(isDesktopClient()?settingsSaveBaseline:settingsSaveBaseline===null?null:JSON.parse(settingsSaveBaseline))===JSON.stringify(next))return true;
-      await history?.idle?.();
+      if(isDesktopClient())await history?.localIdle?.();
+      else await history?.idle?.();
       if(!active())throw Error('설정 저장 기준이 변경되었습니다.');
       if(protectionBootstrapPending){
         const root=isDesktopClient()?await window.nownoteDesktop.storage.readDirectory(NOTE_HISTORY_KEY,[]):await browserHistoryStorage().readDirectory([],{active});
@@ -31046,7 +31085,7 @@ function persist({journalId=null}={}) {
 }
 
 function scheduleServerSync(options = {}) {
-  if (hostedWebSyncSuspended || vaultHistoryApplying) return;
+  if (hostedWebSyncSuspended || vaultHistoryApplying || desktopClosePreparing) return;
   const server = state.settings.server || defaultServerSettings();
   if (server.mode !== "server" || !server.url) return;
   if (isHostedWebClient() && !server.webSessionToken) return;
@@ -31054,6 +31093,7 @@ function scheduleServerSync(options = {}) {
   if (!options.force && countPendingSyncNotes() === 0) return;
   window.clearTimeout(serverSyncTimer);
   serverSyncTimer = window.setTimeout(() => {
+    if(desktopClosePreparing)return;
     syncWebNotesToServer(t("settings.server.syncing"), { skipFormSave: true, automatic:true });
   }, options.delay ?? 1200);
 }

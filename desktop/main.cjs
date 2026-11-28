@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, net, shell } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, net, shell, safeStorage } = require("electron");
 const path = require("path");
 const fs = require("node:fs");
 const { pathToFileURL } = require("node:url");
@@ -6,6 +6,7 @@ const { resolveDocumentPath, isRelativeDocumentReference } = require("./document
 const { createVaultService } = require("./vault-service.cjs");
 const documentFile=require('./document-file.cjs');
 const {createMemoCloseGuard}=require('./memo-close.cjs');
+const {createCloseRecovery,scopeFor}=require('./memo-close-recovery.cjs');
 const {createLazyEditSession}=require('./lazy-edit-session.cjs');
 const {createDesktopDeltaReceive,binding:receiveBinding}=require('./desktop-delta-receive.cjs');
 const {utc}=require('./journal-receive.cjs');
@@ -41,17 +42,36 @@ const primaryInstance = app.requestSingleInstanceLock({workspace:launchWorkspace
 if (!primaryInstance) app.quit();
 else app.on("second-instance", (_event,_args,_cwd,data) => activateMainWindow(data?.workspace==='wiki'?'wiki':'note'));
 let allowMemoClose=false,allowQuit=false;
+const recoveryServer=()=>documentFile.readKeyPath(desktopStorePath(),'nownote.web.settings.v1',['server']).value||{};
+const closeRecovery=createCloseRecovery({filename:path.join(app.getPath('userData'),'memo-close-recovery.sqlite'),safeStorage,
+  currentScope:()=>scopeFor(recoveryServer()),
+  allowed(id){
+    const server=recoveryServer();
+    const account=JSON.stringify([(server.url||'').replace(/\/+$/,''),server.ownerId||'local']);
+    const lookup=field=>documentFile.readKeyPath(desktopStorePath(),'nownote.history.v1',['contexts',account,'notes',id,...field]).value;
+    return !(lookup(['base','crypto_epoch'])>0||lookup(['protection_record'])||lookup(['protectionScope']));
+  },
+});
 const memoClose=createMemoCloseGuard({
   resume(sender,quit){
     if(sender!==mainWindow?.webContents||mainWindow.isDestroyed())return;
     if(quit){allowQuit=true;app.quit();}
     else {allowMemoClose=true;mainWindow.close();}
   },
-  onRejected(sender){
+  async onRejected(sender){
+    if(sender!==mainWindow?.webContents||sender.isDestroyed())return false;
+    const answer=await dialog.showMessageBox(mainWindow,{type:'question',
+      message:'편집본의 로컬 저장을 확인하지 못했습니다.',
+      detail:'복구 사본의 저장까지 확인되어야 종료합니다. 사본을 안전하게 만들 수 없으면 편집 창을 유지합니다.',
+      buttons:['계속 편집','복구 사본 보전 후 종료'],defaultId:0,cancelId:0,noLink:true});
+    return answer.response===1;
+  },
+  preserve:draft=>closeRecovery.preserve(draft),
+  onCanceled(sender,reason){
     quitting=false;
     if(sender!==mainWindow?.webContents||sender.isDestroyed())return;
     sender.send('nownote:cancel-close');
-    void dialog.showMessageBox(mainWindow,{type:'warning',message:'편집본 저장을 확인하지 못해 종료하지 않았습니다.',buttons:['확인']});
+    if(reason==='unpreserved')void dialog.showMessageBox(mainWindow,{type:'warning',message:'복구 사본을 안전하게 보전하지 못해 종료하지 않았습니다.',buttons:['확인']});
   },
 });
 app.on('before-quit',event=>{
@@ -89,6 +109,9 @@ function registerMemoCloseHandlers(){
     &&event.senderFrame?.url.split('?')[0]===pathToFileURL(APP_INDEX).href;
   ipcMain.on('nownote:close-listener-ready',event=>{if(eligible(event))memoClose.ready(event.sender);});
   ipcMain.on('nownote:close-ready',(event,id,saved)=>{if(eligible(event))memoClose.acknowledge(event.sender,id,saved);});
+  ipcMain.on('nownote:preserve-close-ready',(event,id,draft)=>{if(eligible(event))memoClose.acknowledgeRecovery(event.sender,id,draft);});
+  ipcMain.handle('nownote:close-recovery-list',(event,scope)=>eligible(event)?closeRecovery.list(scope):[]);
+  ipcMain.handle('nownote:close-recovery-read',(event,scope,id)=>eligible(event)?closeRecovery.read(scope,id):null);
 }
 
 function notifyStoreChanged(sender,key){
