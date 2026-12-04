@@ -15,6 +15,21 @@ function createPartitionedStore(filename,options={}){
   let editorCatalog=null;
   const treeKey='value:nownote.web.v1',settingsKey='value:nownote.web.settings.v1';
   const editorScopes=key=>[key,'$file',treeKey,settingsKey];
+  function treeOrderState({readOnly=false}={}){
+    const read=(scope,segments)=>parts.select(segments,id=>store.read(scope,id)?.value).value;
+    const file=read('$file',[]),all=file?.metadata?.treeOrders??[];
+    if(readOnly&&file?.metadata&&Array.isArray(all)&&all.length===0)return {orders:[]};
+    const server=read(settingsKey,['server']);
+    if(!server||!['server','local'].includes(server.mode)||typeof server.ownerId!=='string'||!server.ownerId
+      ||server.mode==='server'&&(typeof server.url!=='string'||!server.url||!(server.userToken||server.token)))
+      throw Error('Memo account is not verified');
+    const account=JSON.stringify([server.mode==='server'?server.url.replace(/\/+$/,''):'',server.ownerId]);
+    if(!file?.metadata||!Array.isArray(all)||all.length>2000||all.some(entry=>!entry||typeof entry.account!=='string'
+      ||entry.parentId!==null&&typeof entry.parentId!=='string'||!Array.isArray(entry.ids)||entry.ids.length>5000
+      ||entry.ids.some(id=>typeof id!=='string')||new Set(entry.ids).size!==entry.ids.length))
+      throw Error('Invalid local memo orders');
+    return {account,file,all,orders:all.filter(entry=>entry.account===account).map(({parentId,ids})=>({parentId,ids}))};
+  }
   const catalogStamp=(account,token)=>stamp([account,token]);
   function certificate(key,account,token){
     return currentCertificate?.key===key&&currentCertificate.account===account&&currentCertificate.stamp===token
@@ -44,13 +59,19 @@ function createPartitionedStore(filename,options={}){
   function readCurrentV2(key,account){
     const token=store.readToken([key]),currentStamp=tokenStamp(key,token);
     if(!store.hasScope(key))return {projection:'journal_current_v1',supported:true,account,notes:{},stamp:currentStamp};
-    const rows=new Map(),steps=parts.currentSteps(account);let step=steps.next();
+    const root=store.read(key,'$root')?.value,steps=parts.currentSteps(account);let step=steps.next();
     while(!step.done){
-      if(!rows.has(step.value))rows.set(step.value,store.read(key,step.value)?.value);
-      step=steps.next(rows.get(step.value));
+      step=steps.next(step.value==='$root'?root:store.read(key,step.value)?.value);
     }
     if(step.value.supported)certify(key,step.value,currentStamp);else currentCertificate=null;
     return {...step.value,stamp:currentStamp};
+  }
+  function buildEditorCatalog(key,account,current){
+    const local=JSON.parse(account)[0]==='';
+    const result=journalCatalog.readCatalog(store,key,account,current,local);
+    const items=result.status==='ready'?journalCatalog.matchTree(store,treeKey,result.items,local):null;
+    editorCatalog=items?{key,account,stamp:current,byId:new Map(items.map(item=>[item.id,item]))}:null;
+    return items?{status:'ready',stamp:current,items,...(local?{localSearch:true}:{})}:{status:'unsupported'};
   }
   return {
     selectedAutomaticPlan(key,{account,stamp:expected}){return store.snapshot(()=>{
@@ -93,10 +114,7 @@ function createPartitionedStore(filename,options={}){
     });},
     readJournalCatalog(key,account){return store.snapshot(()=>{
       const token=store.readToken(editorScopes(key)),current=catalogStamp(account,token);
-      const result=journalCatalog.readCatalog(store,key,account,current);
-      const items=result.status==='ready'?journalCatalog.matchTree(store,treeKey,result.items):null;
-      editorCatalog=items?{key,account,stamp:current,byId:new Map(items.map(item=>[item.id,item]))}:null;
-      return items?{status:'ready',stamp:current,items}:{status:'unsupported'};
+      return buildEditorCatalog(key,account,current);
     });},
     journalCatalogStamp(key,account){return store.snapshot(()=>catalogStamp(account,store.readToken(editorScopes(key))));},
     readJournalEditor(key,{account,id,stamp:expected}){return store.snapshot(()=>{
@@ -104,8 +122,14 @@ function createPartitionedStore(filename,options={}){
       const items=editorCatalog?.key===key&&editorCatalog.account===account&&editorCatalog.stamp===current?editorCatalog.byId:null;
       return {...journalCatalog.readEditor(store,key,account,id,expected,current,items),journalStamp:tokenStamp(key,token)};
     });},
-    queryJournalCatalog(key,request){return store.snapshot(()=>journalCatalog.queryCatalog(store,key,request,
-      catalogStamp(request.account,store.readToken(editorScopes(key)))));},
+    queryJournalCatalog(key,request){return store.snapshot(()=>{
+      const {account}=request,stamp=catalogStamp(account,store.readToken(editorScopes(key)));
+      if(request.mode!=='scoped')return journalCatalog.queryCatalog(store,key,request,stamp);
+      const local=request.stamp===stamp&&JSON.parse(account)[0]==='';
+      if(local&&(editorCatalog?.key!==key||editorCatalog.account!==account||editorCatalog.stamp!==stamp))
+        buildEditorCatalog(key,account,stamp);
+      return journalCatalog.queryScopedCatalog(store,key,request,stamp,local?editorCatalog?.byId.values():null);
+    });},
     readCurrentV2(key,account){return store.snapshot(()=>readCurrentV2(key,account));},
     readWindowV2(key,request,{editorOnly=false,expectedCatalogStamp=null}={}){return store.snapshot(()=>{
       const token=store.readToken(editorOnly?editorScopes(key):[key,'$file']),currentStamp=tokenStamp(key,token);
@@ -193,6 +217,33 @@ function createPartitionedStore(filename,options={}){
       });
     },
     write(key,value,expected){return this.commit([{key,value,expected}]);},
+    treeOrders(){return store.snapshot(()=>treeOrderState({readOnly:true}).orders);},
+    swapTreeSiblings({parentId,ids,index,nextIndex,expected},verifyFile){
+      const idOk=id=>typeof id==='string'&&id.length>0&&id.length<=256;
+      if(options.schemaVersion!==2||parentId!==null&&!idOk(parentId)||!Array.isArray(ids)||ids.length>5000
+        ||!ids.every(idOk)||new Set(ids).size!==ids.length||![index,nextIndex].every(i=>Number.isInteger(i)&&i>=0&&i<ids.length)
+        ||Math.abs(index-nextIndex)!==1||!(expected===null||Array.isArray(expected)&&expected.length<=5000&&expected.every(idOk)))
+        throw Error('Invalid sibling order request');
+      const journal='value:nownote.history.v1';
+      const plan=store.snapshot(()=>{
+        const token=store.readToken(editorScopes(journal));
+        const {account,file,orders,all}=treeOrderState();
+        verifyFile(file);
+        let check=journalWindow.settingsSteps(),step=check.next();
+        while(!step.done)step=check.next(store.read(journal,step.value)?.value);
+        const old=orders.find(entry=>entry.parentId===parentId);
+        if(!same(old?.ids??null,expected))throw Error('Memo order changed');
+        journalCatalog.treeOrderProof(store,journal,account,parentId,ids,index,nextIndex);
+        const ordered=[...ids];
+        [ordered[index],ordered[nextIndex]]=[ordered[nextIndex],ordered[index]];
+        const updated=all.filter(entry=>entry.account!==account||entry.parentId!==parentId);
+        if(updated.length>=2000)throw Error('Memo order limit reached');
+        updated.push({account,parentId,ids:ordered});
+        return {token,before:file.metadata,after:{...file.metadata,treeOrders:updated},ordered};
+      });
+      this.writePath('$file',['metadata'],plan.before,plan.after,{token:plan.token});
+      return {ok:true,ids:plan.ordered};
+    },
     writePath(key,path,expected,value,{manifest=null,token=null,additional=[],window=null,editorOnly=false}={}){
       let promotedCertificate=null;
       const plan=store.snapshot(()=>{

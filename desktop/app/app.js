@@ -16779,12 +16779,28 @@ function noteHistoryCaptureDrafts(options = {}) {
     noteHistoryLastError = "계정·서버가 변경되었습니다. 기존 원문을 보존했으며 새 서버 자료를 먼저 불러오세요.";
     return;
   }
-  const notes = noteHistoryWireNotes();
-  const seen = new Set(notes.map(note => note.local_id));
-  for (const [id, item] of Object.entries(noteHistory.currentEntries({excludeWiki:true}))) {
-    if (noteProtectionBlocked(id)) continue;
-    if (["wiki-artifact","wiki-source-snapshot","wiki-ingest-proposal"].includes(item.draft.source)) continue;
-    if (!seen.has(id) && !item.draft.deleted_at) notes.push({ ...item.draft, content: "", deleted_at: new Date().toISOString() });
+  const edited = options.editedTreeNode;
+  const singleMode=state.settings.server.mode==="local"&&!ctx.online
+    ||state.settings.server.mode==="server"&&edited
+      &&noteHistory.currentView(edited.id)?.localOnly===!isTreeNodeSharedForServer(edited);
+  const single = edited && noteHistoryStartupReady && isDesktopClient()
+    && singleMode && noteHistory.deferred?.()
+    && noteHistory.selectable?.(edited.id) && edited === getSelectedTreeNode()
+    && !edited.serverShared && !isReadOnlyTreeNode(edited) && !isEncryptedContent(edited.content)
+    && !noteProtectionBlocked(edited.id);
+  let notes;
+  if (single) {
+    const now = new Date().toISOString();
+    const server = { ...state.settings.server, ownerId: ctx.owner, deviceId: ctx.device };
+    notes = [{ id: null, created_at: now, updated_at: now, ...treeNodeToServerNote(edited, server, null), owner_id: ctx.owner }];
+  } else {
+    notes = noteHistoryWireNotes();
+    const seen = new Set(notes.map(note => note.local_id));
+    for (const [id, item] of Object.entries(noteHistory.currentEntries({excludeWiki:true}))) {
+      if (noteProtectionBlocked(id)) continue;
+      if (["wiki-artifact","wiki-source-snapshot","wiki-ingest-proposal"].includes(item.draft.source)) continue;
+      if (!seen.has(id) && !item.draft.deleted_at) notes.push({ ...item.draft, content: "", deleted_at: new Date().toISOString() });
+    }
   }
   for (const note of notes) {
     if (noteProtectionBlocked(note.local_id)) continue;
@@ -16859,6 +16875,8 @@ async function historyPersistence() {
     browser:browserHistoryStorage,readLegacy:()=>readStorage(NOTE_HISTORY_KEY),key:NOTE_HISTORY_KEY});
 }
 let desktopClosePreparing=false,desktopCloseDraftScope=null,desktopCloseDraftOverflow=false,desktopCloseUserActivity=false;
+let desktopManualSave=Promise.resolve(true);
+let desktopScopedSave=null;
 const desktopCloseDrafts=new Map();
 function desktopCloseScope(){return window.NowCloseRecovery?.scope(state.settings.server);}
 function trackDesktopCloseDraft(id,title,content){
@@ -16885,13 +16903,11 @@ function desktopCloseRecoveryDraft(){
   desktopClosePreparing=true;document.body.inert=true;
   return {scope:desktopCloseDraftScope,notes};
 }
-async function prepareDesktopMemoClose(){
-  if([elements.treeTitleInput,elements.treeContent,elements.dailyContent,elements.worklogContent]
-    .some(editor=>editor&&isEditorComposing(editor)))return false;
-  desktopClosePreparing=true;document.body.inert=true;
-  // Startup diagnostics and background sync errors are not unsaved edits from this session.
-  if(!desktopCloseUserActivity&&!desktopCloseDrafts.size&&!protectionApplying&&!vaultHistoryApplying
-    &&!encryptedSaveTimers.size&&!encryptedSaveFailures.size)return true;
+function desktopMemoComposing(){
+  return [elements.treeTitleInput,elements.treeContent,elements.dailyContent,elements.worklogContent]
+    .some(editor=>editor&&isEditorComposing(editor));
+}
+async function confirmDesktopLocalWrites(){
   try{
     for(;;){
       const capture=noteHistoryCaptureChain,settings=settingsSaveTail;
@@ -16904,6 +16920,44 @@ async function prepareDesktopMemoClose(){
     return !noteHistoryLastError&&!noteHistory?.failure()&&!settingsSaveFailed&&!desktopFailedWrites.size
       &&!encryptedSaveTimers.size&&!encryptedSaveFailures.size&&!protectionApplying&&!vaultHistoryApplying;
   }catch{return false;}
+}
+function saveDesktopMemoLocally(onlyId=null){
+  if(desktopClosePreparing||desktopMemoComposing())return;
+  const scope=desktopCloseScope(),history=noteHistory,selected=state.selectedTreeId;
+  if(onlyId&&desktopScopedSave?.id===onlyId&&desktopScopedSave.scope===scope
+    &&desktopScopedSave.history===history&&desktopScopedSave.promise===desktopManualSave)return;
+  const label=onlyId?null:selected?elements.treeSavedLabel:
+    !elements.dailyPopup.classList.contains("hidden")?elements.dailySavedLabel:null;
+  const current=()=>scope===desktopCloseScope()&&history===noteHistory;
+  if(label)label.textContent="저장 중";
+  const saving=desktopManualSave.then(async()=>{
+    if(!current()||!await confirmDesktopLocalWrites()||!current())return false;
+    if(desktopCloseDraftScope===scope){
+      const ids=onlyId?[onlyId]:Array.from(desktopCloseDrafts.keys());
+      for(const id of ids){
+        if(!current()||desktopMemoComposing())return false;
+        if(history?.currentView(id)?.dirty)await history.seal(id);
+      }
+    }
+    return await confirmDesktopLocalWrites()&&current();
+  }).catch(()=>false);
+  desktopManualSave=saving;
+  if(onlyId)desktopScopedSave={id:onlyId,scope,history,promise:saving};
+  void saving.then(saved=>{
+    if(desktopScopedSave?.promise===saving)desktopScopedSave=null;
+    if(desktopManualSave!==saving||!current()||desktopClosePreparing)return;
+    const message="저장 실패 · 편집본 보존";
+    if(label&&selected===state.selectedTreeId)label.textContent=saved?t("saved"):message;
+    if(!saved)showNotice(message,"error");
+  });
+}
+async function prepareDesktopMemoClose(){
+  if(desktopMemoComposing())return false;
+  desktopClosePreparing=true;document.body.inert=true;
+  // Startup diagnostics and background sync errors are not unsaved edits from this session.
+  if(!desktopCloseUserActivity&&!desktopCloseDrafts.size&&!protectionApplying&&!vaultHistoryApplying
+    &&!encryptedSaveTimers.size&&!encryptedSaveFailures.size)return true;
+  return await desktopManualSave&&await confirmDesktopLocalWrites();
 }
 async function initializeNoteHistory(initialCurrent=null) {
   noteHistoryProjectionScope = NowNoteHistory.key(noteHistoryContext());
@@ -16971,6 +17025,14 @@ async function initializeNoteHistory(initialCurrent=null) {
   }
   document.addEventListener("focusout", event => {
     noteProtectionUI?.check();
+    if(isDesktopClient()&&event.target.matches("#treeContent,#treeTitleInput")
+      &&event.relatedTarget?.closest?.(".open-tab,.tree-label-btn")){
+      const previous=getSelectedTreeNode();
+      if(previous&&!isReadOnlyTreeNode(previous)&&!isEncryptedContent(previous.content)){
+        if(desktopCloseDrafts.has(previous.id))saveDesktopMemoLocally(previous.id);
+        return;
+      }
+    }
     if (event.target.matches("#treeContent,#treeTitleInput,#dailyContent,#worklogContent")) noteHistoryFlush().catch(error => showNotice(error.message, "error"));
   });
   document.addEventListener("visibilitychange", () => {
@@ -16985,8 +17047,11 @@ async function initializeNoteHistory(initialCurrent=null) {
   });
   window.addEventListener("online", () => noteHistoryFlush().catch(error => showNotice(error.message, "error")));
   document.addEventListener("keydown", event => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !event.isComposing) {
-      event.preventDefault(); noteHistoryFlush().catch(error => showNotice(error.message, "error"));
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !event.isComposing
+      && (!isDesktopClient()||!event.shiftKey&&!event.altKey)) {
+      event.preventDefault();
+      if(isDesktopClient())saveDesktopMemoLocally();
+      else noteHistoryFlush().catch(error => showNotice(error.message, "error"));
     }
   });
   finishNoteHistoryBootstrap();
@@ -17361,6 +17426,7 @@ async function initializeApp() {
   }
   await initializeLibrary();
   await initializeNoteHistory(startup?.current);
+  await applyDesktopTreeOrders().catch(error=>showNotice(error.message,'error'));
   initializeWikiNotebook();
   initializeBlockReferences();
   applyLanguageQueryOverride();
@@ -17486,6 +17552,8 @@ async function startMemoApp(){
         }
         const recoveryScope=desktopCloseScope();
         window.NowSelectedNoteView.mount({native,catalogue,openFull,revealRow:revealVirtualTreeRow,recoveryScope,
+          parseLocalSearch:catalogue.localSearch?(text,scope)=>parseSearchQuery(text.trim().toLowerCase(),scope):null,
+          untitled:noteTitle(''),invalidSearchHint:t('search.invalidHint'),
           sync:catalogue.autoSync&&auto?syncSelected:null,
           drawRows(roots,expanded,renderRow){
             installVirtualTreeWindow({...buildTreeWindowRows(roots,expanded),renderRow},elements.treePanel.scrollTop,elements.treePanel.scrollLeft);
@@ -19221,6 +19289,7 @@ async function toggleSettings() {
     closePopupLayers();
     elements.settingsView.classList.remove("hidden");
     renderWorkspacePanel();
+    if (isDesktopClient()) renderPublishPanel();
     refreshMailSettingsStatus();
     refreshVaultStatus();
   } else {
@@ -22777,8 +22846,8 @@ function shouldSendServerNote(item, changedOnly) {
 }
 
 function shouldCountPendingTreeSync(node) {
-  if (isReadOnlyTreeNode(node)) return false;
   if (node?.syncState !== "pending") return false;
+  if (isReadOnlyTreeNode(node)) return false;
   return isTreeNodeSharedForServer(node) || node.serverShared === true;
 }
 
@@ -24398,8 +24467,10 @@ function handleShortcuts(event) {
     toggleGraph();
   }
   if (shortcutMatches(event, "saveState")) {
+    if(isDesktopClient()&&event.defaultPrevented)return;
     event.preventDefault();
-    showCurrentSaveState();
+    if(isDesktopClient())saveDesktopMemoLocally();
+    else showCurrentSaveState();
   }
   if (shortcutMatches(event, "insertTime")) {
     event.preventDefault();
@@ -25367,7 +25438,7 @@ function syncTreeContentFromEditor() {
   trackDesktopCloseDraft(selected.id,selected.title,selected.content);
   selected.tags = extractTags(selected.content);
   markTreeNodeChanged(selected);
-  persist({journalId:selected.id});
+  persist({journalId:selected.id,editedTreeNode:selected});
   renderMarkdownPreview(selected.content);
   renderTags();
   renderNoteStats(selected);
@@ -27108,7 +27179,10 @@ function normalizeSharedView(value) {
 }
 
 function selectTreeNode(id) {
-  noteHistoryFlush().catch(error => showNotice(error.message, "error"));
+  const previous=getSelectedTreeNode();
+  if(isDesktopClient()&&(!previous||!isReadOnlyTreeNode(previous)&&!isEncryptedContent(previous.content))){
+    if(previous&&previous.id!==id&&desktopCloseDrafts.has(previous.id))saveDesktopMemoLocally(previous.id);
+  }else noteHistoryFlush().catch(error => showNotice(error.message, "error"));
   state.selectedTreeId = id;
   expandAncestors(id);
   closeSelectionOverlays();
@@ -30089,21 +30163,33 @@ function searchResults(query, options = {}) {
       createdAt: note.createdAt,
     }));
 
-  const treeResults = flattenTree(state.data.tree)
-    .map((node) => ({
-      type: "tree",
-      id: node.id,
-      title: noteTitle(node.title),
-      meta: `${levelName(node.level)} · ${treePath(node.id).join(" / ")}`,
-      preview: node.content,
-      content: node.content,
-      path: treePath(node.id).join(" / "),
-      tags: node.tags || [],
-      updatedAt: node.updatedAt,
-      createdAt: node.createdAt,
-    }))
-    .filter((result) => matchesSearchResult(result, parsed))
-    .map((node) => ({ ...node, searchText: parsed.text }));
+  const treeResults = [];
+  const firstPathById = new Map();
+  function visit(nodes, parents) {
+    for (const node of Array.isArray(nodes) ? nodes : []) {
+      if (!isPlainObject(node)) continue;
+      const title = noteTitle(node.title);
+      const titles = [...parents, title];
+      // Match treePath's first occurrence for legacy duplicate IDs.
+      if (!firstPathById.has(node.id)) firstPathById.set(node.id, titles.join(" / "));
+      const path = firstPathById.get(node.id);
+      const result = {
+        type: "tree",
+        id: node.id,
+        title,
+        meta: `${levelName(node.level)} · ${path}`,
+        preview: node.content,
+        content: node.content,
+        path,
+        tags: node.tags || [],
+        updatedAt: node.updatedAt,
+        createdAt: node.createdAt,
+      };
+      if (matchesSearchResult(result, parsed)) treeResults.push({ ...result, searchText: parsed.text });
+      visit(node.children, titles);
+    }
+  }
+  visit(state.data.tree, []);
 
   return sortSearchResults([...dailyResults, ...treeResults], sort);
 }
@@ -30310,15 +30396,58 @@ function treeSiblingPosition(node) {
   };
 }
 
-function moveSelectedTreeNode(direction) {
+let desktopTreeSwapPending=null;
+const desktopTreeOrders=new Map();
+async function applyDesktopTreeOrders(){
+  if(!isDesktopClient()||!window.nownoteDesktop.storage.readTreeOrders)return;
+  const scope=desktopCloseScope(),tree=state.data.tree;
+  const entries=await window.nownoteDesktop.storage.readTreeOrders();
+  if(scope!==desktopCloseScope()||tree!==state.data.tree)return;
+  desktopTreeOrders.clear();
+  for(const {parentId,ids} of entries){
+    desktopTreeOrders.set(parentId,ids);
+    const siblings=parentId===null?tree:findTreeNode(tree,parentId)?.children;
+    if(!siblings)continue;
+    const byId=new Map(siblings.map(node=>[node.id,node]));
+    const ordered=ids.flatMap(id=>byId.has(id)?[byId.get(id)]:[]);
+    const listed=new Set(ordered.map(node=>node.id));
+    let cursor=0;
+    for(const [index,node] of siblings.entries())if(listed.has(node.id))siblings[index]=ordered[cursor++];
+  }
+}
+async function moveSelectedTreeNode(direction) {
   const selected = getSelectedTreeNode();
   if (!selected) return;
   const { siblings, index } = treeSiblingPosition(selected);
   const nextIndex = index + direction;
   if (index < 0 || nextIndex < 0 || nextIndex >= siblings.length) return;
+  if(isDesktopClient()&&desktopStorageInfo?.historyProtocol!==1&&window.nownoteDesktop.storage.swapTreeSiblings){
+    if(desktopTreeSwapPending||desktopClosePreparing||protectionApplying||vaultHistoryApplying||desktopMemoComposing())return;
+    const next=siblings[nextIndex],parentId=selected.parentId??null;
+    if(isReadOnlyTreeNode(selected)||isReadOnlyTreeNode(next))return;
+    const tree=state.data.tree;
+    const ids=siblings.map(node=>node.id);
+    const pending=window.nownoteDesktop.storage.swapTreeSiblings({parentId,index,nextIndex,ids,expected:desktopTreeOrders.get(parentId)??null});
+    desktopTreeSwapPending=pending;storagePendingWrites.add(pending);
+    try{
+      const reply=await pending;
+      if(reply?.ok!==true)throw Error('메모 순서 저장을 확인하지 못했습니다.');
+      desktopTreeOrders.set(parentId,reply.ids);
+      if(state.data.tree!==tree||siblings[index]!==selected||siblings[nextIndex]!==next)
+        throw Error('메모 목록이 변경되었습니다. 다시 열어 저장된 순서를 확인하세요.');
+      [siblings[index],siblings[nextIndex]]=[next,selected];
+      renderTree();
+    }catch(error){showNotice(error.message,'error');}
+    finally{storagePendingWrites.delete(pending);desktopTreeSwapPending=null;}
+    return;
+  }
   [siblings[index], siblings[nextIndex]] = [siblings[nextIndex], siblings[index]];
   markTreeNodeChanged(selected);
-  persist();
+  // Sibling order is stored in the tree, not in journal snapshots.
+  if(isDesktopClient()){
+    writeStorage(STORAGE_KEY,state.data);
+    scheduleServerSync();
+  }else persist();
   renderTree();
 }
 
@@ -31083,8 +31212,8 @@ function mergeOverflowTreeChildren(content, children) {
   return [content || "", overflow].filter((part) => part.trim()).join(`\n\n--- ${t("note.mergeChildrenMarker")} ---\n\n`);
 }
 
-function persist({journalId=null}={}) {
-  noteHistoryCaptureDrafts();
+function persist({journalId=null,editedTreeNode=null}={}) {
+  noteHistoryCaptureDrafts({editedTreeNode});
   if(journalId!==null&&noteHistory?.deferred?.()&&(noteHistory.selectable?.(journalId)
     ||noteHistoryEnrolling.has(journalId)&&noteHistory.creatable?.(journalId))){scheduleServerSync();return;}
   if (!isHostedWebClient()) {
@@ -31805,6 +31934,7 @@ function importReportElement(report) {
 }
 
 function renderPublishPanel() {
+  if (isDesktopClient() && elements.settingsView?.classList.contains("hidden")) return;
   if (!elements.publishBundleSelect || !elements.publishNodeList || !elements.publishPreview) return;
   const bundles = state.data.publishBundles || [];
   if (!state.selectedPublishBundleId && bundles[0]) state.selectedPublishBundleId = bundles[0].id;
@@ -32363,7 +32493,8 @@ function showSaved(label) {
     noteHistoryCaptureChain.then(async() => {
       while(storagePendingWrites.size&&history===noteHistory&&bound===key())await Promise.all([...storagePendingWrites]);
       if(history!==noteHistory||bound!==key())return;
-      label.textContent = noteHistoryLastError || noteHistory.failure() ? "저장 실패 · 편집본 보존" : t("saved");
+      label.textContent = noteHistoryLastError || noteHistory.failure() || (isDesktopClient()&&desktopFailedWrites.size)
+        ? "저장 실패 · 편집본 보존" : t("saved");
     }).catch(()=>{if(history===noteHistory&&bound===key())label.textContent="저장 실패 · 편집본 보존";});
     return;
   }

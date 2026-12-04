@@ -65,6 +65,8 @@ contextBridge.exposeInMainWorld("nownoteDesktop", {
     },
     info: () => ipcRenderer.invoke("nownote:desktop-store-info"),
     saveSettings:request=>ipcRenderer.invoke('nownote:settings-save',request),
+    swapTreeSiblings:request=>ipcRenderer.invoke('nownote:desktop-tree-swap',request),
+    readTreeOrders:()=>ipcRenderer.invoke('nownote:desktop-tree-orders'),
     read: (key) => ipcRenderer.invoke("nownote:desktop-store-read", key),
     readPath: (key, segments) => ipcRenderer.invoke('nownote:desktop-store-read-path', key, segments),
     readDirectory: (key, segments) => ipcRenderer.invoke('nownote:desktop-store-read-path', key, segments, true),

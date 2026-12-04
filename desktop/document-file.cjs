@@ -371,6 +371,13 @@ function update(storePath,transform,expectedHash){
 function closeAll(){for(const database of databases.values())database.close();databases.clear();storageOptions.clear();}
 module.exports={FORMAT,initialize,read,readKey,readKeyPath,readKeySnapshot,readKeyCurrent,readKeyNote,readKeyHistoryPage,readKeyWindow,writeKeyWindow,createKeyWindow,writeKeyPath,writeKey,writeHistoryCompanion,writeSettings,readOriginal,casOriginal,info,update,closeAll,
   openProductStore,historyProtocol,writeKeyWindowV2,writeKeyPathV2,
+  treeOrders(file){return historyProtocol(file)===2?open(file).treeOrders():[];},
+  swapTreeSiblings(file,request){
+    if(historyProtocol(file)!==2)throw Error('SQLite v2 is required');
+    return open(file).swapTreeSiblings(request,metadata=>{
+      if(originalState(metadata).pending)throw Error('Protection transition prevents reorder');
+    });
+  },
   readDesktopReceiveTarget,writeDesktopReceiveTarget,
   automaticSyncPlan:(file,key,request)=>open(file).automaticSyncPlan(`value:${key}`,request),
   selectedAutomaticPlan:(file,key,request)=>open(file).selectedAutomaticPlan(`value:${key}`,request),

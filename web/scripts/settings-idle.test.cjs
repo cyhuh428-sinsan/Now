@@ -3,12 +3,14 @@ for(const file of ['web/app.js','desktop/app/app.js']){
  const source=fs.readFileSync(file,'utf8');
  const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
  test(file+': opening preferences does not materialize history and refreshes the visible workspace',async()=>{
-  let hidden=true,whole=0,panels=0,vault=0;
+  let hidden=true,whole=0,panels=0,vault=0,publish=0;
+  const desktop=file.startsWith('desktop/');
   const context={elements:{settingsView:{classList:{contains:()=>hidden,remove:()=>{hidden=false;},add:()=>{hidden=true;}}}},
-   noteHistory:{ensure:()=>{whole++;throw Error('unnecessary whole history');}},closePopupLayers(){},refreshMailSettingsStatus(){},refreshVaultStatus(){vault++;},renderWorkspacePanel(){panels++;}};
+   noteHistory:{ensure:()=>{whole++;throw Error('unnecessary whole history');}},closePopupLayers(){},refreshMailSettingsStatus(){},
+   refreshVaultStatus(){vault++;},renderWorkspacePanel(){panels++;},isDesktopClient:()=>desktop,renderPublishPanel(){publish++;}};
   vm.createContext(context);vm.runInContext(section('async function toggleSettings()', '\nasync function refreshDesktopStorageInfo'),context);
-  await context.toggleSettings();assert.equal(whole,0);assert.equal(panels,1);assert.equal(vault,1);
-  await context.toggleSettings();assert.equal(panels,1);assert.equal(vault,1);
+  await context.toggleSettings();assert.equal(whole,0);assert.equal(panels,1);assert.equal(vault,1);assert.equal(publish,desktop?1:0);
+  await context.toggleSettings();assert.equal(panels,1);assert.equal(vault,1);assert.equal(publish,desktop?1:0);
  });
  test(file+': hidden workspace health does not scan notes',()=>{
   const context={elements:{settingsView:{classList:{contains:()=>true}},workspaceSelect:{},workspaceSummary:{},workspaceHealthList:{}},state:new Proxy({},{get(){throw Error('hidden health scan');}})};

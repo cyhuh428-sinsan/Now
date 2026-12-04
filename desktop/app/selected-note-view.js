@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  function mount({native,catalogue,drawRows,revealRow,saveDraft,openFull,sync,recoveryScope}){
+  function mount({native,catalogue,drawRows,revealRow,saveDraft,openFull,sync,recoveryScope,parseLocalSearch,untitled,invalidSearchHint}){
     const $=id=>document.getElementById(id);
     const view=$('treeView'),editors={title:$('treeTitleInput'),content:$('treeContent')};
     const panel=$('treeEditor'),empty=$('emptyTreeEditor'),status=$('treeSavedLabel');
@@ -22,7 +22,8 @@
     const syncStatus=sync?document.createElement('span'):null;
     if(syncStatus){syncStatus.setAttribute('role','status');syncStatus.dataset.selectedSync='';status.after(syncStatus);}
     $('searchPopoverEyebrow').textContent='지식 메모';
-    $('searchScopeSelect').disabled=true;$('searchSortSelect').disabled=true;
+    const searchScope=$('searchScopeSelect'),searchSort=$('searchSortSelect');
+    searchScope.disabled=!parseLocalSearch;searchSort.disabled=!parseLocalSearch;
     const panelToggle=$('toggleTreePanelBtn');panelToggle.dataset.selectedControl='true';
     const toggleLabel=()=>{
       const collapsed=document.documentElement.dataset.treePanel==='collapsed',label=collapsed?'목록 펼치기':'목록 접기';
@@ -39,7 +40,9 @@
       async save(request){
         const prepared=await native.prepare(request);
         if(prepared.unchanged)return {lease:request.lease};
-        const receipt=await saveDraft(request,prepared);
+        const receipt=prepared.localSeal
+          ?await native.commit({id:request.id,lease:request.lease})
+          :await saveDraft(request,prepared);
         stamp=receipt.stamp;
         if(Object.hasOwn(request.changes,'title')){
           items.get(request.id).title=request.changes.title;
@@ -158,11 +161,16 @@
       const id=selection.view()?.id,text=search.value.trim();
       if(mode==='backlinks'&&!id||mode==='body'&&!text)return;
       const target=mode==='body'?results:linkResults,label=mode==='body'?count:document.createElement('p');
-      if(mode==='body')searchView.classList.remove('hidden');
+      if(mode==='body'){
+        searchView.classList.remove('hidden');
+        if(parseLocalSearch)$('searchPopoverInput').value=text;
+      }
       target.replaceChildren();label.textContent='찾는 중…';
       if(mode==='backlinks')target.append(label);
       try{
-        const found=await native.query({mode,id,text,stamp});
+        const parsed=mode==='body'&&parseLocalSearch?parseLocalSearch(text,searchScope.value):null;
+        if(parsed&&!parsed.valid){label.textContent=invalidSearchHint;return;}
+        const found=await native.query(parsed?{mode:'scoped',scope:parsed.scope,text:parsed.text,sort:searchSort.value,untitled,stamp}:{mode,id,text,stamp});
         if(searchEpoch!==epoch||found.stamp!==stamp)return;
         target.replaceChildren(...found.items.map(item=>button(item.title,()=>{
           if(composing)return;
@@ -183,6 +191,11 @@
       if(event.key==='Enter'&&!event.isComposing){event.preventDefault();search.value=event.target.value;void lookup('body');}
     }
     search.addEventListener('keydown',searchKey);$('searchPopoverInput').addEventListener('keydown',searchKey);
+    if(parseLocalSearch){
+      for(const select of [searchScope,searchSort])select.addEventListener('change',()=>{
+        search.value=$('searchPopoverInput').value;void lookup('body');
+      });
+    }
     const closeSearch=$('searchPopoverCloseBtn');closeSearch.dataset.selectedControl='true';
     closeSearch.addEventListener('click',()=>{searchEpoch++;searchView.classList.add('hidden');});
     document.addEventListener('click',event=>{
