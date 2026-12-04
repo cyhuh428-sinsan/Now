@@ -38,12 +38,13 @@ function accountDirectory(store,key,account){
   return entries?{status:'ready',entries,readDirectory,path:[...path,'notes'],owner:identity[1],notesOnly:context.size===1}:{status:'unsupported'};
 }
 
-function summarizeNote(store,key,directory,id){
+function summarizeNote(store,key,directory,id,withSearchMetadata=false){
   if(!directory.entries.has(id)||/^wiki(?:[-:]|$)/.test(id))return null;
   const path=[...directory.path,id];
   const entry=directory.readDirectory(path);
   if(!entry||!entry.has('draft')||!entry.has('raw')||!entry.has('base')||!entry.has('outbox'))throw unavailable();
-  const draft=store.summarizeObject(key,JSON.stringify([...path,'draft']),draftFields);
+  const fields=withSearchMetadata?[...draftFields,'tags','client_updated_at','updated_at']:draftFields;
+  const draft=store.summarizeObject(key,JSON.stringify([...path,'draft']),fields);
   const item=draft.value;
   if(item.local_id!==id||item.owner_id!==directory.owner)throw unavailable();
   if(item.note_type!=='tree'||String(item.source||'').startsWith('wiki'))return null;
@@ -62,23 +63,26 @@ function summarizeNote(store,key,directory,id){
   const pending=outbox.entries.length;
   const conflict=entry.has('conflict')&&entry.get('conflict')?.value!==null;
   return {id,title:locked?null:item.title,parentId:item.parent_local_id,level:item.level,pending,
+    ...(withSearchMetadata&&!locked?{tags:String(item.tags||'').split(',').map(tag=>tag.trim()).filter(Boolean),
+      updatedAt:item.client_updated_at||item.updated_at}:{}),
     status:locked?'locked':item.deleted_at?'deleted':conflict?'conflict':pending||entry.get('dirty')?.value===true?'pending':'ready'};
 }
 
-function readCatalog(store,key,account,stamp){
+function readCatalog(store,key,account,stamp,withSearchMetadata=false){
   const directory=accountDirectory(store,key,account);
   if(directory.status!=='ready'||!directory.notesOnly)return {status:'unsupported',items:[],stamp};
   try{
     const items=[];
     for(const id of directory.entries.keys()){
-      const item=summarizeNote(store,key,directory,id);
+      const item=summarizeNote(store,key,directory,id,withSearchMetadata);
       if(item)items.push(item);
+      else if(withSearchMetadata)return {status:'unsupported',items:[],stamp};
     }
     return {status:'ready',items,stamp};
   }catch{return {status:'unsupported',items:[],stamp};}
 }
 
-function matchTree(store,key,items){
+function matchTree(store,key,items,withSearchMetadata=false){
   const byId=new Map(items.map(item=>[item.id,item])),sort=[];
   if(!byId.size||items.some(item=>!['ready','pending'].includes(item.status)))return null;
   function walk(path,parentId,level){
@@ -87,15 +91,21 @@ function matchTree(store,key,items){
     for(const [index,[name,descriptor]] of part.entries.entries()){
       const nodePath=[...path,String(index)],ref=JSON.stringify(nodePath);
       if(name!==String(index)||descriptor?.ref!==ref)throw unavailable();
-      const summary=store.summarizeObject(key,ref,['id','groupSharedReadOnly','remoteOwnerId']);
+      const summary=store.summarizeObject(key,ref,['id','groupSharedReadOnly','remoteOwnerId',...(withSearchMetadata?['createdAt']:[])]);
       const source=summary.value,item=byId.get(source.id);
       if(!item||item.level!==level||item.parentId!==parentId||source.groupSharedReadOnly||source.remoteOwnerId
         ||summary.protected||summary.bodyKind!==1)throw unavailable();
-      byId.delete(item.id);sort.push(item);
+      byId.delete(item.id);sort.push(withSearchMetadata?{...item,createdAt:source.createdAt}:item);
       walk([...nodePath,'children'],item.id,level+1);
     }
   }
-  try{walk(['tree'],null,1);return byId.size?null:sort;}catch{return null;}
+  try{
+    if(withSearchMetadata){
+      const daily=store.read(key,JSON.stringify(['daily']))?.value;
+      if(daily&&(daily.type!=='object'||!Array.isArray(daily.entries)||daily.entries.length))return null;
+    }
+    walk(['tree'],null,1);return byId.size?null:sort;
+  }catch{return null;}
 }
 
 function readEditor(store,key,account,id,expected,stamp,items=null){
@@ -148,4 +158,47 @@ function queryCatalog(store,key,request,stamp){
   return {stamp,items};
 }
 
-module.exports={readCatalog,readEditor,queryCatalog,matchTree,editorWindowProof};
+function queryScopedCatalog(store,key,{account,stamp:expected,scope,text,sort,untitled},stamp,ordered){
+  if(expected!==stamp)throw Error('Document journal changed; reload the list before searching');
+  if(!ordered||!['all','title','content','path','tag'].includes(scope)||typeof text!=='string'||text.length>512
+    ||typeof untitled!=='string'||untitled.length>128
+    ||!['updated-asc','updated-desc','created-asc','created-desc','title-asc','title-desc'].includes(sort))throw unavailable();
+  const term=text.trim().toLowerCase(),matches=[],titles=new Map();
+  if(!term)return {stamp,items:[]};
+  for(const item of ordered){
+    const title=item.title||untitled;
+    const parent=item.parentId===null?'':titles.get(item.parentId);
+    if(parent===undefined)throw unavailable();
+    const path=parent?parent+' / '+title:title;
+    titles.set(item.id,path);
+    const tags=item.tags.map(tag=>tag.toLowerCase());
+    let hit=(scope==='all'||scope==='title')&&title.toLowerCase().includes(term)
+      ||(scope==='all'||scope==='path')&&path.toLowerCase().includes(term)
+      ||scope==='tag'&&tags.some(tag=>tag.includes(term.replace(/^#/,'')))
+      ||scope==='all'&&tags.join(' ').includes(term);
+    if(!hit&&(scope==='content'||scope==='all')){
+      const draft=store.read(key,JSON.stringify(['contexts',account,'notes',item.id,'draft']))?.value;
+      const body=draft?.entries?.find(([field])=>field==='content')?.[1]?.value;
+      if(typeof body!=='string'||body.startsWith('NOW_ENCRYPTED_'))throw unavailable();
+      hit=body.toLowerCase().includes(term);
+    }
+    if(hit)matches.push({id:item.id,title,parentId:item.parentId,level:item.level,status:item.status,path,
+      createdAt:item.createdAt,updatedAt:item.updatedAt});
+  }
+  const collator=new Intl.Collator('ko-KR',{numeric:true,sensitivity:'base'});
+  const time=(row,field)=>new Date(row[field]||0).getTime()||0;
+  const direction=sort.endsWith('-asc')?1:-1,field=sort.startsWith('created-')?'createdAt':'updatedAt';
+  matches.sort((a,b)=>direction*(sort.startsWith('title-')?collator.compare(a.title,b.title):time(a,field)-time(b,field)));
+  return {stamp,items:matches};
+}
+
+function treeOrderProof(store,key,account,parentId,ids,index,nextIndex){
+  const directory=accountDirectory(store,key,account);
+  if(!directory.notesOnly)throw unavailable();
+  for(const [i,id] of ids.entries()){
+    const item=summarizeNote(store,key,directory,id);
+    if(!item||item.parentId!==parentId||item.status==='deleted'
+      ||(i===index||i===nextIndex)&&!['ready','pending'].includes(item.status))throw unavailable();
+  }
+}
+module.exports={readCatalog,readEditor,queryCatalog,queryScopedCatalog,matchTree,editorWindowProof,treeOrderProof};

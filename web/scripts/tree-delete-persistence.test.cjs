@@ -20,7 +20,8 @@ for(const surface of ['web','desktop/app']){
       isHostedWebClient:()=>false,STORAGE_KEY:'data',writeStorage:()=>wholeWrites++,
       scheduleServerSync:()=>schedules++,renderTree:()=>{},renderDeletedTreeButton:()=>{},
     });
-    const start=source.indexOf('function persist({journalId=null}={})');
+    const start=source.indexOf('function persist({journalId=');
+    assert.notEqual(start,-1);
     vm.runInContext(source.slice(start,source.indexOf('\nfunction scheduleServerSync(',start)),box);
     const at=source.indexOf('  elements.deleteTreeBtn.addEventListener(');
     vm.runInContext(source.slice(at,source.indexOf('\n  elements.deletedTreeBtn.addEventListener',at)),box);
@@ -60,8 +61,8 @@ for(const surface of ['web','desktop/app']){
       findTreeNode:()=>null,render:()=>{},renderDeletedTreeList:()=>{},
       noteHistoryCaptureDrafts:()=>captures++,noteHistoryEnrolling:new Set(),noteHistory:{deferred:()=>true,selectable:id=>id===node.id},
       scheduleServerSync:()=>{},isHostedWebClient:()=>false,STORAGE_KEY:'data',writeStorage:()=>wholeWrites++});
-    for(const [startName,endName] of [['function persist({journalId=null}={})','\nfunction scheduleServerSync('],['function restoreDeletedTreeNode(','\nasync function permanentlyDeleteTreeNode(']]){
-      const start=source.indexOf(startName);vm.runInContext(source.slice(start,source.indexOf(endName,start)),box);
+    for(const [startName,endName] of [['function persist({journalId=','\nfunction scheduleServerSync('],['function restoreDeletedTreeNode(','\nasync function permanentlyDeleteTreeNode(']]){
+      const start=source.indexOf(startName);assert.notEqual(start,-1);vm.runInContext(source.slice(start,source.indexOf(endName,start)),box);
     }
     box.restoreDeletedTreeNode(node.id);assert.equal(wholeWrites,0);assert.equal(captures,1);
     assert.equal(box.state.data.tree[0].content,node.content);assert.equal(box.state.data.deletedTree.length,0);

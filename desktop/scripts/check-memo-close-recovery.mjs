@@ -26,7 +26,7 @@ dialog.showMessageBox=(window,options)=>{
   if(options?.buttons?.[1]!=='복구 사본 보전 후 종료')return original(window,options);
   const count=fs.existsSync(choices)?fs.readFileSync(choices,'utf8').trim().split('\\n').length:0;
   fs.appendFileSync(choices,JSON.stringify({buttons:options.buttons,defaultId:options.defaultId,cancelId:options.cancelId})+'\\n');
-  return Promise.resolve({response:[0,1,2][count]??0});
+  return Promise.resolve({response:${process.argv.includes('--ctrl-save')}?[0,2][count]??0:[0,1,2][count]??0});
 };
 app.whenReady().then(()=>session.defaultSession.webRequest.onBeforeRequest((details,callback)=>callback({cancel:!details.url.startsWith('file:')})));
 const Module=require('node:module');
@@ -35,6 +35,19 @@ const yamlPath=fromInstalledDependencies.resolve('js-yaml');
 Module.registerHooks({resolve(specifier,context,next){
   return next(specifier==='js-yaml'?yamlPath:specifier,context);
 }});
+const productStore=require(${JSON.stringify(path.join(repo,'desktop','document-file.cjs'))});
+globalThis.qaRejectedWrites=0;
+for(const name of ['writeDesktopStartup','writeHistoryCompanion','writeKey','writeKeyWindow','writeKeyWindowV2','writeKeyPath','writeKeyPathV2']){
+  const originalWrite=productStore[name];
+  productStore[name]=(store,key,...args)=>{
+    if(globalThis.qaRejectWrites&&store===${JSON.stringify(path.join(profile,'nownote-desktop-store.json'))}
+      &&(name==='writeDesktopStartup'||['nownote.web.v1','nownote.history.v1'].includes(key))){
+      globalThis.qaRejectedWrites++;
+      throw Object.assign(new Error('QA simulated SQLite write rejection'),{code:'SQLITE_FULL'});
+    }
+    return originalWrite(store,key,...args);
+  };
+}
 try{require(${JSON.stringify(path.join(repo,'desktop','main.cjs'))});}
 catch(error){fs.appendFileSync(${JSON.stringify(path.join(run,'error.log'))},error.stack+'\\n');app.whenReady().then(()=>app.quit());}`);
 const candidate=path.join(nodeModules,'electron','dist','electron.exe');
@@ -76,6 +89,43 @@ async function exitNormally(instance){
 let instance,failure;
 const report={sqliteV2BeforeLaunch:true,normalExit:false,cleaned:false};
 try{
+  if(process.argv.includes('--ctrl-save')){
+    instance=await launch();
+    const {page}=instance;
+    const id=await evaluate(page,`(()=>{document.getElementById('addRootBtn').click();return getSelectedTreeNode().id;})()`);
+    const save=()=>evaluate(page,`document.getElementById('treeContent').dispatchEvent(new KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true,cancelable:true}))`);
+    await evaluate(page,`(serverSyncRunning=true,true)`);
+    assert.equal(await evaluate(page,setContent(control)),control);
+    await save();
+    assert.equal(await evaluate(page,`(async()=>typeof desktopManualSave!=="undefined"&&await desktopManualSave&&serverSyncRunning)()`),true);
+    await close(instance);await exitNormally(instance);instance=null;
+    await assert.rejects(fs.access(choices));
+    try{
+      assert.equal(documents.openProductStore(path.join(profile,'nownote-desktop-store.json'),{profileDirectory:profile}),2);
+      const history=documents.readKeyPath(path.join(profile,'nownote-desktop-store.json'),'nownote.history.v1',['contexts','["","local_user"]','notes',id]).value;
+      assert.equal(history.draft.content,control);
+      assert.equal(history.revisions.at(-1).snapshot.note.content,control);
+    }finally{documents.closeAll();}
+    instance=await launch();
+    const reopened=instance.page;
+    assert.equal(await evaluate(reopened,`findTreeNode(state.data.tree,${JSON.stringify(id)})?.content`),control);
+    Object.assign(report,{ctrlSVerifiedInSQLite:true,restoredAfterRestart:true,closedWhileSyncBusy:true});
+    await evaluate(reopened,`(selectTreeNode(${JSON.stringify(id)}),true)`);
+    await evaluate(instance.main,'(globalThis.qaRejectWrites=true,true)');
+    assert.equal(await evaluate(reopened,setContent(value)),value);
+    await evaluate(reopened,`document.getElementById('treeContent').dispatchEvent(new KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true,cancelable:true}))`);
+    assert.equal(await evaluate(reopened,'(async()=>await desktopManualSave)()'),false);
+    assert.ok(await evaluate(instance.main,'globalThis.qaRejectedWrites')>0);
+    await close(instance);
+    await until(async()=>Boolean((await fs.readFile(choices,'utf8'))&&await evaluate(reopened,`!document.body.inert&&document.getElementById('treeContent').value===${JSON.stringify(value)}`)),'failed save warns and keeps draft');
+    await close(instance);await exitNormally(instance);instance=null;
+    try{
+      const store=path.join(profile,'nownote-desktop-store.json');
+      assert.equal(documents.openProductStore(store,{profileDirectory:profile}),2);
+      assert.equal(documents.readKeyPath(store,'nownote.history.v1',['contexts','["","local_user"]','notes',id]).value.draft.content,control);
+    }finally{documents.closeAll();}
+    Object.assign(report,{failedSaveWarnedAndKeptDraft:true,failedSaveKeptPreviousSQLite:true});
+  }else{
   instance=await launch();
   const companion=await evaluate(instance.page,`(async()=>{
     const storage=window.nownoteDesktop.storage,key='nownote.library.v1';
@@ -132,6 +182,7 @@ try{
   assert.equal(finalPrompts.length,3);assert.equal(finalPrompts[2].buttons[2],'그래도 종료');
   const result={sameWindowBackgroundLibraryWriteKeptJournalGrant:true,untouchedWithBackgroundErrorClosedWithoutPrompt:true,explicitExitWithFailedSave:true,continuedWithDraft:true,confirmedRecoveryBeforeNormalExit:true,reviewedAfterRestart:true,ciphertextOnly:true,otherScopeIsolated:true,originalUnchangedBeforeManualRestore:true,manualRestorePersistedAfterRestart:true,normalCloseWhileSyncIdleUnresolved:true};
   Object.assign(report,result);
+  }
 } catch(error){failure=error;}
 finally {
   activeChild?.client?.close();activeChild?.main?.close();

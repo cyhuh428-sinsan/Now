@@ -38,6 +38,7 @@ const activationPending = new Set();
 let quitting = false;
 const pendingNavigation=new WeakMap();
 const selectedFrames=new WeakSet();
+const selectedFrameEpochs=new WeakMap();
 const primaryInstance = app.requestSingleInstanceLock({workspace:launchWorkspace});
 if (!primaryInstance) app.quit();
 else app.on("second-instance", (_event,_args,_cwd,data) => activateMainWindow(data?.workspace==='wiki'?'wiki':'note'));
@@ -222,6 +223,11 @@ function registerDesktopStorageHandlers() {
     }
     if(!selectedFrames.has(event.sender))throw Error('목록을 먼저 열어 주세요.');
     binding();
+    if(method==='commit'){
+      const {sender,senderFrame}=event,epoch=selectedFrameEpochs.get(sender);
+      return selected.commit(sender,request,()=>!sender.isDestroyed()&&sender===mainWindow?.webContents
+        &&sender.mainFrame===senderFrame&&selectedFrames.has(sender)&&selectedFrameEpochs.get(sender)===epoch);
+    }
     return selected[method](event.sender,request);
   });
   for(const [route,method]of [['open','open'],['current','current'],['page','page'],['select','select'],['full','full'],['note','note'],['select-window','selectWindow'],['note-window','noteWindow'],['create-window','createWindow']])ipcMain.handle('nownote:history-'+route,(event,payload)=>{
@@ -275,6 +281,20 @@ function registerDesktopStorageHandlers() {
     // A projection is not a full-store write baseline.
     if(typeof shallow!=='boolean')throw Error('Invalid document directory option');
     return documentFile.readKeyPath(desktopStorePath(),key,segments,shallow);
+  });
+  const assertOrderFrame=event=>{
+    assertTrustedStoreFrame(event);
+    if(event.sender!==mainWindow?.webContents||event.senderFrame.url.split('?')[0]!==pathToFileURL(APP_INDEX).href)
+      throw Error('Invalid memo order request');
+  };
+  ipcMain.handle('nownote:desktop-tree-orders',event=>{
+    assertOrderFrame(event);return documentFile.treeOrders(desktopStorePath());
+  });
+  ipcMain.handle('nownote:desktop-tree-swap',(event,request)=>{
+    assertOrderFrame(event);
+    if(selectedFrames.has(event.sender)||!request||Object.keys(request).sort().join(',')!=='expected,ids,index,nextIndex,parentId')
+      throw Error('Invalid memo order request');
+    return storeMutation(event.sender,'nownote.web.v1',()=>documentFile.swapTreeSiblings(desktopStorePath(),request));
   });
 
   function writeFrom(event,key,value,options){
@@ -412,7 +432,9 @@ function createMainWindow(startFile = APP_INDEX,workspace=launchWorkspace) {
       memoClose.request(sender,event);
     });
     sender.on('did-start-navigation',(details,_url,inPlace,mainFrame)=>{
-      if((details?.isMainFrame??mainFrame)&&!(details?.isInPlace??inPlace)){memoClose.reset(sender);selectedFrames.delete(sender);}
+      if((details?.isMainFrame??mainFrame)&&!(details?.isInPlace??inPlace)){
+        memoClose.reset(sender);selectedFrames.delete(sender);selectedFrameEpochs.set(sender,{});
+      }
     });
     sender.once('destroyed',()=>memoClose.reset(sender));
   }

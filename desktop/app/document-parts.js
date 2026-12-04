@@ -105,8 +105,10 @@
     if(!Array.isArray(identity)||identity.length!==2||identity.some(v=>typeof v!=='string')||JSON.stringify(identity)!==account)
       throw Error('Invalid journal account');
     const unavailable=()=>({projection:'journal_current_v1',supported:false});
-    // This cache belongs to one immutable storage snapshot, never to a later read.
-    const validated=new Map();
+    // Shared directory parts last for this snapshot; leaf parts last for one note.
+    const shared=new Map(),leaf=new Map();
+    let cache=shared;
+    const validated={get:id=>shared.get(id)??leaf.get(id),set:(id,part)=>cache.set(id,part)};
     function* object(path){const row=yield* selectSteps(path,true,validated);return row.part?.type==='object'?new Map(row.part.entries):null;}
     function* value(path){return (yield* selectSteps(path,false,validated)).value;}
     const rootRow=yield* selectSteps([],true,validated);
@@ -123,7 +125,9 @@
     const wikiIndexSupported=bucket.size===1;
     const path=['contexts',account,'notes'],entries=yield* object(path);if(!entries)return unavailable();
     const allowed=new Set(['raw','draft','base','revisions','outbox','receipts','conflict','dirty','localOnly','needsBaseline','replicaSelected','edit_generation','completed_outbox','archived_outbox','comparison','wiki_source_snapshot','error']);
+    cache=leaf;
     for(const id of entries.keys()){
+      leaf.clear();
       const location=[...path,id],entry=yield* object(location);
       if(!entry||[...entry.keys()].some(k=>!allowed.has(k))||['raw','draft','base','revisions','outbox','receipts'].some(k=>!entry.has(k)))return unavailable();
       let errorValue=null,conflictCode=null;
